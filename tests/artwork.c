@@ -26,12 +26,13 @@ static BYTE *read_pixels(const wchar_t *path,UINT *w,UINT *h){
 int main(void){
     const wchar_t *names[]={L"units",L"motion-0",L"motion-1",L"motion-2",L"motion-3",L"motion-4",
         L"ultimate",L"portraits-silk",L"portraits-iron",L"title-landscape",L"title-swordsman",
-        L"domains",L"domain-props",L"result-crests",L"roster-busts"};
+        L"domains",L"domain-props",L"result-crests",L"roster-busts",L"elements"};
+    const int count=(int)(sizeof names/sizeof *names);
     assert(SUCCEEDED(CoInitialize(NULL)));
     assert(SUCCEEDED(CoCreateInstance(&CLSID_WICImagingFactory,NULL,CLSCTX_INPROC_SERVER,
                                       &IID_IWICImagingFactory,(void**)&factory)));
     double worst=0;
-    for(int i=0;i<15;i++){
+    for(int i=0;i<count;i++){
         wchar_t path[160];UINT w,h,x,y;
         swprintf(path,160,L"assets/%ls.png",names[i]); BYTE *a=read_pixels(path,&w,&h);
         swprintf(path,160,L"assets/runtime-art/%ls.jxr",names[i]);BYTE *b=read_pixels(path,&x,&y);
@@ -46,6 +47,6 @@ int main(void){
         free(a);free(b);assert(rms<5);
     }
     IWICImagingFactory_Release(factory);CoUninitialize();
-    printf("15 release images: all dimensions and alpha bytes identical; worst visible RGB RMS %.2f/255.\n",worst);
+    printf("%d release images: all dimensions and alpha bytes identical; worst visible RGB RMS %.2f/255.\n",count,worst);
     return 0;
 }

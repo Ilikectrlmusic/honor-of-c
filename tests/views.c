@@ -255,6 +255,51 @@ static void tap_key(int k) {
     ui_key(k, 1);
     ui_key(k, 0);
 }
+static void interface_motion(void) {
+    ui_reset();
+    ticks(30);
+    ui_draw(); capture(before);
+    uint32_t rest = draw_region_hash(69,438,213,54);
+    app.mx = 145; app.my = 464;
+    ticks(4);
+    ui_draw(); capture(after);
+    uint32_t rising = draw_region_hash(69,438,213,54);
+    ticks(10);
+    ui_draw(); capture(after);
+    uint32_t hot = draw_region_hash(69,438,213,54);
+    assert(rest != rising && rising != hot && hot != rest);
+    app.mx = 100; app.my = 330;
+    ticks(12);
+    ui_draw(); capture(after);
+    assert(rest == draw_region_hash(69,438,213,54));
+    tap_key(VK_RETURN);
+    ticks(30);
+    tap_key('7'); ticks(5);
+    ui_draw(); capture(before);
+    ui_draw(); capture(after);
+    assert(!memcmp(before,after,sizeof before)); /* no timeline advancement on redraw */
+    ticks(30);
+    ui_draw(); capture(after);
+    assert(memcmp(before,after,sizeof before));
+
+    ui_start(141);
+    app.mx = 650; app.my = 370;
+    tap_key('R'); ticks(1);
+    assert(app.hud.castPulse[2] > .9f && app.g.u[0].cd[2] > 0);
+    app.g.u[0].cd[2] = .3f;
+    ticks(15);
+    tap_key(VK_ESCAPE);
+    float time = app.g.time, cd = app.g.u[0].cd[2];
+    ticks(3); ui_draw(); capture(before);
+    ticks(10); ui_draw(); capture(after);
+    assert(app.g.time == time && app.g.u[0].cd[2] == cd && !app.hud.readyPulse[2]);
+    assert(memcmp(before,after,sizeof before)); /* only the dialog is entering */
+    tap_key(VK_ESCAPE); ticks(5);
+    assert(!app.g.u[0].cd[2] && app.hud.readyPulse[2] > .8f);
+    ticks(40);
+    assert(!app.hud.readyPulse[2]);
+    puts("UI motion: reversible hover, deterministic hero transition, paused dialog and cooldown recovery passed.");
+}
 static int cue_energy(void) {
     short mix[2048];
     int sum = 0;
@@ -493,6 +538,7 @@ int main(void) {
     assert(app.overlay == NONE);
     spectator_check();
     garrison_view();
+    interface_motion();
     ceremony_checks();
     training_checks();
     draw_close();

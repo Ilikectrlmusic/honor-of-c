@@ -49,6 +49,7 @@ enum {
     S_STONE,
     S_COIN,
     S_PICK0, S_PICK1, S_PICK2, S_PICK3, S_PICK4, S_PICK5, S_PICK6, S_PICK7, S_PICK8, S_PICK9, S_VS, S_FRACTURE,
+    S_THUNDER, S_TIDE, S_FURNACE, S_FROST, S_INK,
     VO_COUNTDOWN,
     VO_MARCH,
     VO_FIRST,
@@ -94,6 +95,7 @@ enum {
 #define TIDE_ECHO_RADIUS 86.f
 #define AEGIS_RADIUS 158.f
 #define ARC_REACH 180.f
+#define INK_INTERVAL .105f
 typedef struct {
     const wchar_t *name, *role, *tag, *bio, *skill[3], *desc[3];
     uint32_t color;
@@ -116,11 +118,18 @@ typedef struct {
     float hp, maxhp, shield, power, reach, speed, period, atk, think, cd[3], slow, stun, haste, empower, buff,
         respawn, anim, moving, recall, repath, grace, aggro, tag[HEROES], lastCombat;
 } Unit;
+/* A delayed hit retains its original brush / wave direction after the caster
+   moves or turns. This is presentation data, not projectile velocity. */
+typedef struct {
+    V direction;
+    int index;
+} SealMotion;
 typedef struct {
     int live, owner, serial, target, tserial, team, kind, style;
     V p, v, start;
     float life, damage, radius, splash, slow, stun;
     uint32_t color, hits[(MAXU + 31) / 32];
+    SealMotion seal;
 } Shot;
 typedef struct {
     int live, kind, n;
@@ -128,6 +137,7 @@ typedef struct {
     float life, total, size;
     uint32_t color;
     int team, anchor, anchorSerial;
+    SealMotion seal;
 } Fx;
 typedef struct {
     wchar_t msg[100];
@@ -196,6 +206,7 @@ int xp_next(const Unit *u);
 int protected_building(const Game *g, int id);
 int walkable(const Game *g, V p);
 int game_fx_position(const Game *g,const Fx *f,V *out);
+float damage_rise(float progress);
 int visible(const Game *g, int team, V pos);
 void game_rally(Game *g, V pos);
 int alive(const Unit *u);

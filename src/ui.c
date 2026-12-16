@@ -25,6 +25,70 @@ static const wchar_t *diffs[] = {L"入门", L"标准", L"精锐"};
 static int hit(float x, float y, float w, float h) {
     return A.mx >= x && A.my >= y && A.mx < x + w && A.my < y + h;
 }
+static float smooth(float t) {
+    t = clampf(t, 0, 1);
+    return t * t * (3 - 2 * t);
+}
+/* Measure recent pointer dwell over each control. Leaving one card and
+   entering the next ramps both smoothly without moving either hit box.
+   No presentation time is advanced by a draw, even on device recreation. */
+static void menu_tick(float dt) {
+    MenuMotion *m = &A.menu;
+    if (m->screen != A.screen || m->overlay != A.overlay) {
+        memset(m->trail, 0, sizeof m->trail);
+        if (m->screen != A.screen)
+            m->screenAge = 0;
+        m->overlayAge = 0;
+        m->screen = A.screen;
+        m->overlay = A.overlay;
+    }
+    m->screenAge += dt;
+    m->overlayAge += dt;
+    memmove(m->trail + 1, m->trail, sizeof m->trail - sizeof m->trail[0]);
+    m->trail[0] = (PointerSample){vec(A.mx,A.my), dt};
+}
+static float hover(float x, float y, float w, float h) {
+    float left = .15f, insideTime = 0;
+    for (int i = 0; i < 10 && left > 0; i++) {
+        PointerSample s = A.menu.trail[i];
+        float span = fminf(left, s.dt);
+        if (s.point.x >= x && s.point.y >= y && s.point.x < x+w && s.point.y < y+h)
+            insideTime += span;
+        left -= span;
+    }
+    return smooth(insideTime / .15f);
+}
+static void hud_reset(void) {
+    float hp = P.maxhp > 0 ? clampf(P.hp / P.maxhp, 0, 1) : 1;
+    A.hud = (HudMotion){.hp = hp, .trailHp = hp, .gold = P.gold};
+    memcpy(A.hud.casts,G.castCount,sizeof G.castCount);
+    memcpy(A.hud.cooldown,P.cd,sizeof P.cd);
+    memcpy(A.hud.score,G.kills,sizeof G.kills);
+}
+static void hud_tick(float dt) {
+    HudMotion *h = &A.hud;
+    float hp = clampf(P.hp / P.maxhp, 0, 1);
+    if (hp < h->hp && h->damageHold <= 0)
+        h->damageHold = .14f;
+    h->hp = hp;
+    h->damageHold = fmaxf(0, h->damageHold - dt);
+    h->trailHp = fmaxf(hp, h->trailHp - (h->damageHold > 0 ? 0 : dt * .70f));
+    for (int i = 0; i < 3; i++) {
+        h->castPulse[i] = G.castCount[i] != h->casts[i] ? 1 : fmaxf(0, h->castPulse[i] - dt/.28f);
+        h->readyPulse[i] = h->cooldown[i] > 0 && P.cd[i] == 0 && alive(&P) ? 1
+                            : fmaxf(0, h->readyPulse[i] - dt/.54f);
+        if (P.cd[i] > 0)
+            h->readyPulse[i] = 0;
+        h->casts[i] = G.castCount[i];
+        h->cooldown[i] = P.cd[i];
+    }
+    for (int i = 0; i < 2; i++) {
+        h->scorePulse[i] = G.kills[i] != h->score[i] ? 1 : fmaxf(0, h->scorePulse[i] - dt/.73f);
+        h->score[i] = G.kills[i];
+    }
+    h->goldPulse = P.gold > h->gold + 5 ? 1 : fmaxf(0, h->goldPulse - dt/.43f);
+    h->gold = P.gold;
+}
 static void txt(const wchar_t *s, float x, float y, float w, float h, float size, uint32_t c, int face,
                 int al) {
     label(s, x, y, w, h, size, c, 1, face, al);
@@ -49,11 +113,48 @@ static void crest(float x, float y, float s, uint32_t c) {
     float b[] = {x - 12 * s, y + 16 * s, x, y + 7 * s, x + 11 * s, y + 15 * s, x, y + 12 * s};
     poly(b, 4, c, .85f);
 }
+/* Brushed brass and lacquer share a fine inset rule and folded corners. */
+static void corners(float x, float y, float w, float h, float size, uint32_t c, float alpha) {
+    for (int i = 0; i < 4; i++) {
+        float xx = x + (i%2 ? w : 0), yy = y + (i/2 ? h : 0);
+        float u = i%2 ? -size : size, v = i/2 ? -size : size;
+        float p[] = {xx,yy, xx+u,yy, xx+u*.26f,yy+v*.16f, xx+u*.16f,yy+v*.26f, xx,yy+v};
+        poly(p, 5, c, alpha);
+    }
+}
+static void gleam(float x, float y, float w, float h, float u, float strength) {
+    if (u <= 0 || u >= 1) return;
+    float xx = x - w*.34f + u*w*1.68f;
+    cursor_clip(x, y, w, h);
+    float p[] = {xx,y, xx+w*.2f,y, xx+w*.02f,y+h, xx-w*.18f,y+h};
+    poly(p, 4, 0xfffbdd, strength);
+    line(xx + w*.24f, y, xx + w*.06f, y+h, 0xfff7c7, strength*.75f, 2);
+    clip_end();
+}
 static void button(float x, float y, float w, float h, const wchar_t *name, int primary) {
-    int over = hit(x, y, w, h);
-    box(x, y, w, h, primary ? (over ? 0xf7dfab : GOLD) : (over ? 0x314540 : INK), primary ? 1 : .93f);
-    frame(x + .5f, y + .5f, w - 1, h - 1, primary ? 0xf7dfab : GOLD, primary ? .9f : .45f, 1);
-    txt(name, x, y, w, h, 16, primary ? INK : PAPER, F_BOLD, 1);
+    float hot = hover(x, y, w, h), lift = 2 * hot;
+    uint32_t ink = primary ? 0x302316 : PAPER;
+    box(x, y+3, w, h, 0x040e12, .54f);
+    y -= lift;
+    if (primary) {
+        glow(x+w*.5f, y+h*.6f, w*.74f, h*1.04f, 0xe6ab52, .17f+hot*.32f);
+        gradient(x, y, w, h, 0xffeaba, 1, 0xc5904e, 1, 1);
+        glow(x+w*.48f, y+h*.48f, w*.54f, h*.52f, 0xffdf97, .61f);
+        box(x, y, w, h, 0xffefbc, hot*.47f);
+        frame(x+.5f, y+.5f, w-1, h-1, 0xffe5a8, .99f, 1);
+        frame(x+3.5f, y+3.5f, w-7, h-7, 0x8e622e, .59f, 1);
+        corners(x+4, y+4, w-8, h-8, 8, 0x996633, .91f);
+        gleam(x+1, y+1, w-2, h-2, hot, .44f);
+    } else {
+        gradient(x, y, w, h, 0x213e40, .98f, INK, .98f, 1);
+        box(x, y, w, h, 0x3d7b70, hot*.43f);
+        glow(x+w*.5f, y+h*.69f, w*.5f, h*.31f, JADE, hot*.27f);
+        frame(x+.5f, y+.5f, w-1, h-1, GOLD, .57f+.43f*hot, 1);
+        corners(x+1,y+1,w-2,h-2,8+7*hot,GOLD,.8f);
+        float r = (w-4)*hot*.5f;
+        line(x+w*.5f-r, y+h-1, x+w*.5f+r, y+h-1, 0xffe3a4, hot, 1.7f);
+    }
+    txt(name, x, y, w, h, primary && h >= 50 ? 18 : 16, ink, F_BOLD, 1);
 }
 static void chip(float x, float y, float w, const wchar_t *s, uint32_t c) {
     box(x, y, w, 23, INK, .87f);
@@ -75,8 +176,14 @@ static void area_button(Area a,const wchar_t *s,int primary){button(a.x,a.y,a.w,
 static void mast(void) {
     crest(65,46,.78f,GOLD);
     txt(L"岚境",90,30,80,32,23,PAPER,F_SERIF,0);
-    chip(1036,33,90,A.muted ? L"M  ·  静音" : L"M  ·  声音",A.muted?MUTED:GOLD);
-    chip(1137,33,90,L"F11  ·  全屏",GOLD);
+    for (int i = 0; i < 2; i++) {
+        float x = 1036 + i*101;
+        float k = A.overlay == NONE ? hover(x,33,90,23) : 0;
+        chip(x,33,90,i ? L"F11  ·  全屏" : A.muted ? L"M  ·  静音" : L"M  ·  声音",
+             !i && A.muted ? MUTED : GOLD);
+        box(x,33,90,23,GOLD,.18f*k);
+        frame(x+.5f,33.5f,89,22,PAPER,k,1);
+    }
 }
 static void home(void) {
     /* Fixed reconstructed scenery; only the transparent swordsman can deform. */
@@ -86,11 +193,20 @@ static void home(void) {
     gradient(0, 0, 795, 720, 0x071a1d, .88f, 0x081619, 0, 0);
     gradient(0, 556, 1280, 164, DEEP, 0, DEEP, .88f, 1);
     mast();
-    txt(L"岚 境", 57, 199, 560, 143, 113, PAPER, F_SERIF, 0);
-    txt(L"五人结阵，三路争锋。", 68, 349, 500, 42, 28, PAPER, F_SERIF, 0);
-    button(homeChoose.x, homeChoose.y, homeChoose.w, homeChoose.h, L"选择英雄     →", 1);
-    button(homeGuide.x, homeGuide.y, homeGuide.w, homeGuide.h, L"战场指南", 0);
+    txt(L"岚 境", 59, 203, 560, 143, 113, 0x0c191b, F_SERIF, 0);
+    foil_label(L"岚 境", 57, 199, 560, 143, 113, 0xfff2d6, 0xe8c98d, 1, F_SERIF, 0);
+    /* Small vermilion seal, using the same mountain mark as the mast. */
+    box(354,232,33,42,0xb43e2b,.94f);
+    frame(357,235,27,36,0xffdba0,.92f,1);
+    crest(370.5f,253,.62f,0xffe5b7);
+    line(70,345,335,345,GOLD,.63f,1);
+    diamond(341,345,3.7f,GOLD,1);
+    gradient(347,344,98,2,GOLD,.61f,GOLD,0,0);
+    txt(L"五人结阵，三路争锋。", 68, 356, 500, 42, 28, PAPER, F_SERIF, 0);
+    area_button(homeChoose, L"选择英雄     →", 1);
+    area_button(homeGuide, L"战场指南", 0);
     rule(68, 637, 1143);
+    glow(75,665,12,12,JADE,.35f);
     oval(75, 665, 4, 4, JADE, 1, 1, 1);
     txt(L"离线就绪", 88, 650, 102, 30, 13, PAPER, F_BOLD, 0);
     txt(L"5 V 5     /     单 人 战 役", 865, 650, 346, 30, 13, GOLD, F_UI, 2);
@@ -164,24 +280,37 @@ static void skillart(int role, int slot, float x, float y, float w, float h, flo
 }
 static void select_role(int role) {
     if (role != A.selected) {
+        A.menu.fromRole = A.selected;
         A.selected = role;
         A.selectedAt = A.clock;
         audio_event(S_PICK0 + role);
     }
 }
+static void illustration(int role, float x, float y, float w, float height, float offset) {
+    domain_draw(role, x, y, w, height, A.clock);
+    float ph = role < 5 ? height*484/497 : w*664/400, pw = role < 5 ?
+          ph * (float[]){634.f / 822, 634.f / 822, 638.f / 822, 759.f / 1024, 771.f / 1024}[role] : w;
+    living_art(role < 5 ? role+1 : RIG_STORM+role-5, x + (w - pw) / 2 + offset,
+               y + (role < 5 ? height-ph : 16), pw, ph, A.clock, 1);
+}
 static void showcase(int role) {
     const HeroDef *h = &heroes[role];
     float x = 869, y = 84, w = 370, height = 497;
-    float age = clampf((A.clock - A.selectedAt) / .28f, 0, 1), settle = (1 - age) * (1 - age);
-    float t = A.clock;
+    float age = A.clock - A.selectedAt, in = smooth(age/.26f);
+    float slide = (1 - smooth(age/.34f)) * (role < A.menu.fromRole ? -1 : 1);
     uint32_t color = h->color;
     cursor_clip(x, y, w, height);
-    domain_draw(role, x, y, w, height, t);
-    float ph = role<5?484:w*664/400, pw=role<5?
-          ph * (float[]){634.f / 822, 634.f / 822, 638.f / 822, 759.f / 1024, 771.f / 1024}[role]:w;
-    living_art(role<5?role+1:RIG_STORM+role-5, x + (w - pw) / 2 + settle * 7,
-               y + (role<5?height-ph:16) + settle * 2, pw, ph, t,
-               1 - settle * .12f);
+    int change = in < 1 && A.menu.fromRole != role;
+    if (change) {
+        illustration(A.menu.fromRole, x, y, w, height, -12 * in);
+        opacity_begin(in);
+    }
+    illustration(role, x, y, w, height, 26*slide);
+    if (change) opacity_end();
+    if (age < .48f) {
+        float k = smooth(age/.48f);
+        glow(x+w*.5f, y+height*(1-k), w*.84f, 104, color, sinf(k*3.14159f)*.26f);
+    }
     gradient(x, y + height - 113, w, 113, DEEP, 0, DEEP, .96f, 1);
     box(x + 19, y + height - 63, 24, 2, color, .95f);
     txt(h->name, x + 17, y + height - 57, 155, 48, 31, PAPER, F_SERIF, 0);
@@ -199,29 +328,51 @@ static void draft(void) {
     mast();
     txt(L"战前集结", 37, 71, 460, 60, 45, PAPER, F_SERIF, 0);
     const HeroDef *h = &heroes[A.selected];
+    float age = A.clock - A.selectedAt;
+    glow(1050, 554, 367, 186, h->color, .14f);
+    glow(340, 501, 572, 156, h->color, .064f);
+    gradient(245, 105, 405, 1, GOLD, .65f, GOLD, 0, 0);
+    diamond(238, 105, 3.7f, GOLD, 1);
     showcase(A.selected);
     for (int i = 0; i < HERO_COUNT; i++) {
         Area r = card_area(i);
         float x = r.x, y = r.y, w = r.w, b = y + r.h;
-        int selected = i == A.selected, over = inside(r);
+        int selected = i == A.selected;
+        float over = hover(x, y, w, r.h);
+        float reveal = smooth((A.menu.screenAge - (i%5)*.027f - (i/5)*.04f)/.23f);
+        float pulse = selected ? 1-smooth(age/.36f) : 0;
+        float grow = (selected ? 2.6f : 0) + 4.6f * over + 5*pulse;
         uint32_t c = heroes[i].color;
-        /* The original five paintings have a much taller headpiece than the
-           new busts: frame their eyes, not a uniform sliver of each forehead. */
         static const float focus[HERO_COUNT]={.35f,.39f,.30f,.23f,.38f,.08f,.08f,.08f,.08f,.08f};
-        portrait(i, x, y, w, r.h, focus[i], selected || over ? 1 : .88f);
-        gradient(x, b - 56, w, 56, DEEP, 0, DEEP, .96f, 1);
-        frame(x, y, w, r.h,
-              selected ? GOLD
-              : over   ? PAPER
-                       : 0x596a66,
-              selected ? 1 : .74f, selected ? 2.5f : 1);
+        box(x, y+3, w, r.h, 0x010909, .66f);
+        cursor_clip(x, y, w, r.h);
+        portrait(i, x-grow, y-grow+10*(1-reveal), w+2*grow, r.h+2*grow,
+                 focus[i], (selected ? 1 : .84f + .16f*over)*(.45f+.55f*reveal));
+        gradient(x, b - 64, w, 64, DEEP, 0, DEEP, .98f, 1);
+        gradient(x, b - 48, w, 48, c, 0, c, (selected ? .25f : .14f*over), 1);
+        if (selected)
+            gleam(x, y, w, r.h, age/.41f, .19f);
+        clip_end();
+        frame(x+.5f, y+.5f, w-1, r.h-1, 0x819590, .6f, 1);
         if (selected) {
-            box(x, y, w, 3, GOLD, 1);
-            chip(x + 5, y + 5, 48, L"已选择", GOLD);
-        } else
+            frame(x, y, w, r.h, GOLD, 1, 2.4f);
+            frame(x+3, y+3, w-6, r.h-6, 0xffe9b4, .77f, 1);
+            corners(x+3,y+3,w-6,r.h-6,15+10*pulse,0xffdf88,1);
+            float tab[] = {x+4,y+4, x+66,y+4, x+55,y+26, x+4,y+26};
+            poly(tab, 4, 0xf5d69b, 1);
+            txt(L"已选择", x+5, y+4, 50, 21, 12, INK, F_BOLD, 1);
+            diamond(x+w*.5f, b, 5, GOLD, 1);
+            diamond(x+w*.5f, b, 2.3f, PAPER, 1);
+        } else {
+            if (over > 0) {
+                frame(x, y, w, r.h, c, over, 1.8f);
+                corners(x+1,y+1,w-2,r.h-2,16*over,PAPER,over);
+            }
+            gradient(x, y, w, 33, DEEP, .51f, DEEP, 0, 1);
             fmt(x + 7, y + 3, 35, 19, 12, PAPER, F_NUM, 0, L"%02d", i + 1);
-        txt(heroes[i].name, x + 9, b - 35, w - 58, 31, 22, PAPER, F_SERIF, 0);
-        txt(heroes[i].role, x + w - 50, b - 28, 40, 23, 13, c, F_BOLD, 2);
+        }
+        txt(heroes[i].name, x + 9, b - 35 - over*2, w - 58, 31, 22, PAPER, F_SERIF, 0);
+        txt(heroes[i].role, x + w - 50, b - 28 - over*2, 40, 23, 13, c, F_BOLD, 2);
     }
     const Area bio={39,471,801,30};
     const float bioSize=19;
@@ -232,9 +383,17 @@ static void draft(void) {
     const float skillY=(bioInkBottom+difficulty_area(0).y-40)*.5f;
     for (int j = 0; j < 3; j++) {
         float x = 40 + j * 269;
-        skillart(A.selected, j, x, skillY, 40, 40, 1);
+        float over = hover(x,skillY-1,239,42);
+        float entrance = 1 - smooth((age - j*.036f)/.24f);
+        glow(x+20,skillY+20,51,35,h->color,.37f*over+.26f*entrance);
+        skillart(A.selected, j, x, skillY, 40, 40, 1-.49f*entrance);
         frame(x, skillY, 40, 40, h->color, .75f, 1);
-        fmt(x + 51, skillY+4, 195, 30, 15, PAPER, F_BOLD, 0, L"%lc   %ls", L"QER"[j], h->skill[j]);
+        corners(x,skillY,40,40,7,GOLD,.7f+over*.3f);
+        if(j < 2) line(x+243,skillY+7,x+243,skillY+33,GOLD,.24f,1);
+        wchar_t key[] = {L"QER"[j],0};
+        txt(key, x+52, skillY, 19, 40, 18, GOLD, F_NUM, 0);
+        label(h->skill[j], x+79+9*entrance, skillY, 158, 40, 16, PAPER, 1-.54f*entrance, F_BOLD, 0);
+        line(x+79,skillY+34,x+79+103*over,skillY+34,h->color,over,1.3f);
         if (hit(x, skillY-1, 239, 42)){
             /* Share the difficulty row's unused right side, rather than
                squeezing the hover text between the spells and buttons. */
@@ -246,8 +405,17 @@ static void draft(void) {
     txt(L"敌方强度", 40, 563, 100, 33, 15, MUTED, F_UI, 0);
     for (int i = 0; i < 3; i++) {
         Area r = difficulty_area(i);
-        box(r.x, r.y, r.w, r.h, A.difficulty == i ? GOLD : INK, 1);
-        frame(r.x, r.y, r.w, r.h, GOLD, .46f, 1);
+        int active = A.difficulty == i;
+        float k = hover(r.x,r.y,r.w,r.h);
+        if (active) {
+            gradient(r.x, r.y, r.w, r.h, 0xffe8ad,1,0xd3a969,1,1);
+            diamond(r.x+12,r.y+16.5f,2.6f,0x825729,1);
+            diamond(r.x+r.w-12,r.y+16.5f,2.6f,0x825729,1);
+        } else {
+            box(r.x, r.y, r.w, r.h, INK, 1);
+            box(r.x, r.y, r.w, r.h, JADE, .17f*k);
+        }
+        frame(r.x+.5f, r.y+.5f, r.w-1, r.h-1, GOLD, .48f+.52f*k, 1);
         txt(diffs[i], r.x, r.y, r.w, r.h, 14, A.difficulty == i ? INK : PAPER, F_BOLD, 1);
     }
     rule(38, 605, 1201);
@@ -325,8 +493,9 @@ static void world_fx(int layer) {
                 tankTell = f->n == 3 && f->kind == FX_ULT_CAST && visible(&G, 0, f->b);
             if (seeStart || tankTell) {
                 V end = f->b;
-                if (f->n == 4 && f->kind == FX_ULT_IMPACT && !visible(&G, 0, end)) {
-                    /* Do not leave ghost silhouettes in unrevealed territory. */
+                if (((f->n == 4 && f->kind == FX_ULT_IMPACT) || (f->n == 9 && f->kind == FX_ULT_CAST)) &&
+                    !visible(&G, 0, end)) {
+                    /* Never trace a dash or an ink stroke to a hidden caster. */
                     end = f->a;
                     for (int step = 1; step <= 12; step++) {
                         V probe = add(f->a, mul(sub(f->b, f->a), step / 12.f));
@@ -417,7 +586,12 @@ static void battlefield(void) {
     if(A.screen==TRAINING)art(ART_DOJO,0,0,1280,720,0,0,1536,1024,1,0);
     else art(ART_MAP, org.x, org.y, WW * z, WH * z, 0, 0, 1464, 1074, 1, 0);
     box(0, 0, 1280, 720, 0x10282a, .10f);
-    int cinematic = A.screen == FINALE || A.screen == REPORT || A.screen == OPENING;
+    int ending = A.screen == FINALE || A.screen == REPORT;
+    int cinematic = ending || A.screen == OPENING;
+    if (ending) {
+        int losing = 1 - G.winner;
+        present_core_floor(world(G.u[16+7*losing].pos),z,losing,A.sceneTime);
+    }
     if (!cinematic && !G.training) shroud(org.x, org.y, WW * z, WH * z, G.sight[0], GW, GH, G.sightFrame,1);
     if(A.screen==OPENING && A.sceneTime>2)
         shroud(org.x,org.y,WW*z,WH*z,G.sight[0],GW,GH,G.sightFrame,clampf((A.sceneTime-2)/.95f,0,1));
@@ -472,12 +646,13 @@ static void battlefield(void) {
         uint32_t c = teamColor[u->team];
         int hero = u->kind == HERO, building = u->kind == CORE || u->kind == TOWER;
         oval(p.x, p.y, sz * .30f, sz * .11f, 0x14211c, .52f, 1, 0);
-        if (hero || building || A.hoverUnit == id || u->kind == GOLEM) {
-            oval(p.x, p.y, sz * .40f, sz * .157f, id == 0 ? GOLD : c, hero ? .98f : .76f, 0, id == 0 ? 3 : 2);
-        } else {
-            oval(p.x, p.y, sz * .31f, sz * .12f, c, .84f, 0, 1.7f);
+        if (!ending) {
+            if (hero || building || A.hoverUnit == id || u->kind == GOLEM)
+                oval(p.x, p.y, sz * .40f, sz * .157f, id == 0 ? GOLD : c, hero ? .98f : .76f, 0, id == 0 ? 3 : 2);
+            else
+                oval(p.x, p.y, sz * .31f, sz * .12f, c, .84f, 0, 1.7f);
         }
-        if (id == 0) {
+        if (id == 0 && !cinematic) {
             float q[] = {p.x - 4, p.y + sz * .23f, p.x, p.y + sz * .29f, p.x + 4, p.y + sz * .23f};
             poly(q, 3, GOLD, 1);
         }
@@ -592,8 +767,13 @@ static void battlefield(void) {
             paint_coin_amount(f, a, coin_target(f, a, z), z);
         else {
             float k = clampf(1 - f->life / f->total, 0, 1);
-            fmt(a.x - 51, a.y - 30 - k * 34, 102, 27, f->size, 0x202720, F_BOLD, 1, L"%d", f->n);
-            fmt(a.x - 52, a.y - 32 - k * 34, 102, 27, f->size, f->color, F_BOLD, 1, L"%d", f->n);
+            float alpha = 1 - smooth((k-.62f)/.38f);
+            float x = a.x + f->b.x, y = a.y - 30 - damage_rise(k) + f->b.y;
+            float size = f->size + roundf(3 * (1 - smooth(k/.21f)));
+            wchar_t number[16];
+            swprintf(number,16,L"%d",f->n);
+            label(number,x-50,y+2,102,30,size,0x111a1b,alpha,F_BOLD,1);
+            label(number,x-51,y,102,30,size,f->color,alpha,F_BOLD,1);
         }
     }
     if(labelsAlpha<1)opacity_end();
@@ -606,6 +786,7 @@ static void minimap(void) {
     box(x, y, w, h, DEEP, .16f);
     shroud(x, y, w, h, G.sight[0], GW, GH, G.sightFrame,1);
     frame(x - 1, y - 1, w + 2, h + 2, GOLD, .65f, 1);
+    corners(x-2,y-2,w+4,h+4,14,GOLD,.99f);
     for (int phase = 0; phase < 2; phase++)
         for (int i = phase ? 0 : 10; i < (phase ? 10 : MAXU); i++) {
             Unit *u = &G.u[i];
@@ -614,6 +795,10 @@ static void minimap(void) {
             float xx = x + u->pos.x / WW * w, yy = y + u->pos.y / WH * h;
             uint32_t c = teamColor[u->team];
             if (i < 10) {
+                if (!i) {
+                    float k=fmodf(G.time*.81f,1);
+                    oval(xx,yy,5+6*k,5+6*k,GOLD,.8f*(1-k),0,1.4f);
+                }
                 oval(xx, yy, i == 0 ? 4.4f : 3.2f, i == 0 ? 4.4f : 3.2f, DEEP, 1, 1, 0);
                 oval(xx, yy, i == 0 ? 3.5f : 2.6f, i == 0 ? 3.5f : 2.6f, i == 0 ? PAPER : c, 1, 1, 0);
             } else if (u->kind == TOWER || u->kind == CORE)
@@ -632,8 +817,13 @@ static void minimap(void) {
     txt(L"岚境峡谷   /   战术地图", x, 158, w, 21, 11, MUTED, F_UI, 1);
 }
 static void panel(float x, float y, float w, float h) {
+    box(x, y+2, w, h, 0x040e14, .42f);
     box(x, y, w, h, DEEP, .94f);
-    frame(x + .5f, y + .5f, w - 1, h - 1, GOLD, .4f, 1);
+    frame(x + .5f, y + .5f, w - 1, h - 1, GOLD, .46f, 1);
+    if (w > 130) {
+        gradient(x+1,y+1,w-2,h*.52f,0x2f5153,.33f,0x102527,0,1);
+        corners(x+1,y+1,w-2,h-2,9,GOLD,.69f);
+    }
 }
 /* Measured width + fixed side bearings, rather than a one-size-fits-all panel. */
 static float pill(float y, const wchar_t *s, int size, int face, uint32_t c, float pad, float height) {
@@ -691,6 +881,13 @@ static void battle_dispatch(void) {
         float age = G.time - G.cardStart, enter = 1 - clampf(age / .17f, 0, 1);
         float y = 81 - enter * enter * 10;
         uint32_t rim = k->first ? 0xffd48a : k->victimTeam ? 0x7edbd7 : 0xef988c;
+        float pulse = 1-smooth(age/.47f);
+        glow(640,y+27,241,44,rim,.5f*pulse);
+        for (int side=-1;side<=1;side+=2) {
+            float x = 640 + side*(116+93*(1-pulse));
+            glow(x,y+28,69,6,rim,pulse);
+            diamond(x,y+28,4,rim,pulse);
+        }
         float shape[] = {462, y + 27, 485, y + 11, 554, y + 7,  570, y,      710, y,
                          726, y + 7,  795, y + 11, 818, y + 27, 796, y + 47, 717, y + 51,
                          703, y + 58, 577, y + 58, 563, y + 51, 484, y + 47};
@@ -721,34 +918,118 @@ static void battle_dispatch(void) {
         Feed *f = &G.feed[i];
         if (!f->msg[0] || G.time - f->time >= 3.5f)
             continue;
-        float y = (G.cardCount ? 146 : 82) + shown * 35;
+        float age = G.time - f->time;
+        float appear = smooth(age/.16f)*smooth((3.5f-age)/.24f);
+        float y = (G.cardCount ? 146 : 82) + shown * 35 + 9*(1-appear);
         float w = clampf(text_width(f->msg, 15, F_BOLD) + 70, 144, 630), x = 640 - w / 2;
         float plate[] = {x,     y + 15, x + 13,     y,      x + w - 13, y,
                          x + w, y + 15, x + w - 13, y + 30, x + 13,     y + 30};
-        poly(plate, 6, DEEP, .92f);
-        line(x + 14, y + 1, x + w - 14, y + 1, f->color, .53f, 1);
-        diamond(x + 19, y + 15, 3.5f, f->color, .95f);
-        diamond(x + w - 19, y + 15, 3.5f, f->color, .95f);
-        txt(f->msg, x + 28, y, w - 56, 30, 15, f->color, F_BOLD, 1);
+        poly(plate, 6, DEEP, .92f*appear);
+        line(x + 14, y + 1, x + w - 14, y + 1, f->color, .53f*appear, 1);
+        diamond(x + 19, y + 15, 3.5f, f->color, .95f*appear);
+        diamond(x + w - 19, y + 15, 3.5f, f->color, .95f*appear);
+        label(f->msg, x + 28, y, w - 56, 30, 15, f->color, appear, F_BOLD, 1);
         shown++;
+    }
+}
+static void score_strip(void) {
+    float shape[] = {456,14, 824,14, 797,55, 714,58, 701,69, 579,69, 566,58, 483,55};
+    poly(shape,8,DEEP,.94f);
+    for (int k = 0; k < 2; k++) {
+        float s = k ? 1 : -1, x = 640+s*115, pulse = A.hud.scorePulse[k];
+        uint32_t c = k ? RED : JADE;
+        float wing[] = {640+s*179,17, 640+s*70,17, 640+s*76,54, 640+s*155,51};
+        poly(wing,4,k ? 0x762e30 : 0x0a6363,.5f);
+        glow(x,35,53,24,c,.14f+.24f*pulse);
+        line(640+s*184,14,640+s*157,55,c,.81f,1.6f);
+        line(640+s*157,55,640+s*74,58,c,.68f,1);
+        line(640+s*74,58,640+s*61,69,GOLD,.71f,1);
+        diamond(640+s*71,37,3,c,.91f);
+        fmt(x-39,16,78,39,28+roundf(pulse*4),c,F_NUM,1,L"%02d",G.kills[k]);
+    }
+    line(456,14,824,14,GOLD,.74f,1);
+    line(579,69,701,69,GOLD,.68f,1);
+    fmt(570, 17, 140, 28, 23, PAPER, F_NUM, 1, L"%02d:%02d", (int)G.time / 60, (int)G.time % 60);
+    txt(L"峡 谷 对 决", 570, 44, 140, 19, 10, GOLD, F_UI, 1);
+}
+
+/* Sweep the remaining fraction clockwise from twelve. The dark sector is
+   clipped to the icon so it never covers its key, title or neighboring slot. */
+static void cooldown(Area r, float remaining, float span) {
+    float frac = clampf(remaining/span,0,1), cx = r.x+r.w*.5f, cy = r.y+r.h*.5f;
+    float fan[70] = {cx,cy};
+    for (int i = 0; i <= 32; i++) {
+        float a = 6.2831853f*(i/32.f-1)*frac;
+        fan[2+i*2] = cx+sinf(a)*68;
+        fan[3+i*2] = cy-cosf(a)*68;
+    }
+    cursor_clip(r.x,r.y,r.w,r.h);
+    box(r.x,r.y,r.w,r.h,DEEP,.14f);
+    poly(fan,34,0x020a12,.71f);
+    line(cx,cy,fan[2],fan[3],0xfff1d4,.68f,1.3f);
+    glow(cx,cy,34,19,DEEP,.84f);
+    fmt(r.x,cy-18,r.w,38,24,PAPER,F_NUM,1,L"%.1f",remaining);
+    clip_end();
+    box(r.x,r.y+r.h-2,r.w*(1-frac),2,GOLD,1);
+}
+static void skill_tile(int i, Area r) {
+    const HeroDef *h = &heroes[P.role];
+    int recall = i == 3, aimed = A.pending == i;
+    float cd = recall ? P.recall : P.cd[i];
+    float cast = recall ? 0 : A.hud.castPulse[i], ready = recall ? 0 : A.hud.readyPulse[i];
+    float hot = A.overlay == NONE ? hover(r.x,r.y,r.w,r.h) : 0;
+    float lift = 3*hot + 3*aimed - 2*cast;
+    float x = r.x, y = r.y-lift, w = r.w, height = r.h, cx = x+w*.5f;
+    float shine = i==2 && cd<=0 && alive(&P) ? .57f+.29f*sinf(G.time*3) : 0;
+    uint32_t c = recall ? JADE : i==2 ? GOLD : h->color;
+    Area icon = {x+3,y+3,w-6,height-26};
+    glow(cx,y+height*.4f,w*.78f,height*.84f,c, .36f*hot + .42f*shine + .65f*ready + .45f*cast);
+    panel(x,y,w,height);
+    if (recall) {
+        glow(cx, y+32, 38, 29, JADE, .29f);
+        oval(cx, y+32, 21, 21, JADE, .57f, 0, 1);
+        glyph(7, cx, y+32, 36, JADE);
+    } else {
+        skillart(P.role, i, icon.x,icon.y,icon.w,icon.h,1);
+    }
+    if (cd > .04f)
+        cooldown(icon,cd,recall ? 4 : h->cd[i]);
+    if (ready > 0 || cast > 0) {
+        box(icon.x,icon.y,icon.w,icon.h,0xfff4da,.43f*fmaxf(ready,cast));
+        gleam(icon.x,icon.y,icon.w,icon.h,1-ready,.5f);
+        float e = 3*(1-cast);
+        frame(x-e,y-e,w+e*2,height+e*2,c,cast,1.8f);
+    }
+    float key[] = {x+2,y+2, x+24,y+2, x+24,y+18, x+13,y+23, x+2,y+18};
+    poly(key,5,DEEP,.95f);
+    wchar_t code[] = {L"QERB"[i],0};
+    txt(code,x+2,y+1,22,20,14,cd > .04f ? MUTED : GOLD,F_NUM,1);
+    txt(recall ? L"回城" : h->skill[i], x, y+height-24, w, 23, 14, aimed ? GOLD : PAPER, F_BOLD, 1);
+    float emphasis = aimed ? 1 : fmaxf(hot,fmaxf(shine,ready));
+    frame(x+.5f,y+.5f,w-1,height-1,aimed ? PAPER : c,.46f+.54f*emphasis,1+emphasis);
+    corners(x+1,y+1,w-2,height-2,7+6*emphasis,c,.74f+emphasis*.25f);
+    if (shine > 0 || aimed) {
+        diamond(cx,y,5,INK,1);
+        diamond(cx,y,3.5f,aimed ? PAPER : GOLD,1);
+        glow(cx,y,18,6,0xfff4be,shine);
     }
 }
 static void hud(void) {
     Unit *u = &P;
     const HeroDef *h = &heroes[u->role];
     minimap();
-    panel(477, 15, 326, 54);
-    fmt(485, 16, 79, 47, 30, JADE, F_NUM, 1, L"%02d", G.kills[0]);
-    fmt(718, 16, 77, 47, 30, RED, F_NUM, 1, L"%02d", G.kills[1]);
-    line(568, 28, 568, 55, GOLD, .36f, 1);
-    line(712, 28, 712, 55, GOLD, .36f, 1);
-    fmt(570, 18, 140, 28, 23, PAPER, F_NUM, 1, L"%02d:%02d", (int)G.time / 60, (int)G.time % 60);
-    txt(L"峡 谷 对 决", 570, 45, 140, 19, 10, GOLD, F_UI, 1);
+    score_strip();
     panel(1032, 21, 152, 39);
-    diamond(1051, 40, 6, GOLD, 1);
+    float money = A.hud.goldPulse;
+    glow(1051,40,28+52*money,19,GOLD,.24f+.46f*money);
+    box(1033,22,150,37,GOLD,.16f*hover(1032,21,152,39));
+    diamond(1051, 40, 6+3*money, GOLD, 1);
+    diamond(1051, 40, 2, 0x724625, 1);
     fmt(1065, 22, 106, 36, 16, GOLD, F_BOLD, 0, L"%d   商店 P", u->gold);
     panel(1193, 21, 59, 39);
-    txt(L"Ⅱ", 1193, 20, 59, 38, 20, PAPER, F_BOLD, 1);
+    box(1194,22,57,37,JADE,.17f*hover(1193,21,59,39));
+    box(1216,33,4,15,PAPER,.96f);
+    box(1225,33,4,15,PAPER,.96f);
     battle_dispatch();
     /* Personal status and persistent controls. */
     gradient(0, 572, 1280, 148, DEEP, 0, DEEP, .84f, 1);
@@ -757,35 +1038,23 @@ static void hud(void) {
     frame(30, 622, 65, 69, h->color, .83f, 1);
     fmt(106, 620, 204, 26, 17, PAPER, F_BOLD, 0, L"%ls   Lv.%d", h->name, u->level);
     box(106, 652, 199, 8, 0x334443, 1);
-    box(106, 652, 199 * clampf(u->hp / u->maxhp, 0, 1), 8, JADE, 1);
+    float hp = clampf(u->hp / u->maxhp, 0, 1);
+    box(106, 652, 199 * A.hud.trailHp, 8, 0xffbb65, .94f);
+    box(106, 652, 199 * hp, 8, hp <= .24f ? RED : JADE, 1);
+    box(106, 652, 199 * hp, 2, 0xd3ffdc, .62f);
+    for (int i=1; i<10; i++)
+        box(106+19.9f*i,652,1,8,DEEP,.49f);
+    if (u->shield > 0)
+        box(106,647,199*clampf(u->shield/u->maxhp,0,1),3,GOLD,1);
     box(106, 664, 199, 3, 0x334443, 1);
     box(106, 664, 199 * clampf((float)u->xp / xp_next(u), 0, 1), 3, GOLD, 1);
     fmt(106, 671, 204, 21, 12, MUTED, F_NUM, 0, L"HP  %d / %d     KDA  %d/%d/%d", (int)fmaxf(0, u->hp),
         (int)u->maxhp, u->kills, u->deaths, u->assists);
     for (int i = 0; i < 4; i++) {
         float x = 455 + i * 94;
-        uint32_t c = i == 3 ? JADE : h->color;
-        float cd = i < 3 ? u->cd[i] : u->recall;
-        int hot = hit(x, 612, 85, 86);
-        panel(x, 612, 85, 85);
-        if (hot)
-            box(x + 1, 613, 83, 83, c, .14f);
-        box(x + 1, 613, 83, 2, c, 1);
-        if (i == 3)
-            glyph(7, x + 43, 641, 32, c);
-        else
-            skillart(u->role, i, x + 3, 616, 79, 44, cd > .04f ? .64f : 1.f);
-        if (cd > .04f) {
-            box(x + 2, 615, 81, 46, DEEP, .44f);
-            fmt(x, 617, 85, 43, 24, PAPER, F_NUM, 1, L"%.1f", cd);
-        }
-        txt(i == 3 ? L"回城" : h->skill[i], x, 658, 85, 23, 14, PAPER, F_BOLD, 1);
-        wchar_t key[] = {L"QERB"[i], 0};
-        txt(key, x, 679, 85, 16, 12, GOLD, F_NUM, 1);
-        if (hot && A.overlay == NONE) {
-            pill(564, i == 3 ? L"引导 4 秒后返回泉水，受击或行动会中断。" : h->desc[i], 14, F_UI, PAPER, 17,
-                 34);
-        }
+        skill_tile(i,(Area){x,612,85,85});
+        if (hit(x,612,85,85) && A.overlay == NONE)
+            pill(564, i==3 ? L"引导 4 秒后返回泉水，受击或行动会中断。" : h->desc[i],14,F_UI,PAPER,17,34);
     }
     txt(L"SPACE  普攻     G  集结     TAB  战绩", 880, 633, 369, 26, 15, PAPER, F_UI, 2);
     txt(L"滚轮  缩放     F1  指南     ESC  暂停", 884, 664, 365, 24, 13, MUTED, F_UI, 2);
@@ -809,7 +1078,10 @@ static void hud(void) {
 static void modal(float x, float y, float w, float h, const wchar_t *eyebrow, const wchar_t *title) {
     box(0, 0, 1280, 720, DEEP, .73f);
     panel(x, y, w, h);
-    box(x, y, 52, 3, GOLD, 1);
+    float reveal = A.menu.overlay == A.overlay ? smooth(A.menu.overlayAge/.25f) : 1;
+    glow(x+w*.18f,y+49,w*.27f,82,JADE,.085f*reveal);
+    gradient(x+2,y+1,w*.66f*reveal,2,GOLD,1,GOLD,0,0);
+    corners(x+2,y+2,w-4,h-4,15+9*reveal,GOLD,.82f);
     txt(eyebrow, x + 31, y + 23, w - 64, 20, 12, GOLD, F_NUM, 0);
     txt(title, x + 29, y + 46, w - 58, 57, 36, PAPER, F_SERIF, 0);
 }
@@ -818,6 +1090,7 @@ static void training_start(int role) {
     audio_clear();
     invalidate_shroud();
     game_training(&G, role);
+    hud_reset();
     A.practiceQueued = -1;
     A.screen = TRAINING;
     A.overlay = NONE;
@@ -854,11 +1127,7 @@ static void training_hud(void) {
     txt(L"空格 / 右键  普攻", 168, 664, 144, 22, 14, PAPER, F_UI, 0);
     for (int i = 0; i < 3; i++) {
         Area r = trainingSlot(i);
-        panel(r.x, r.y, r.w, r.h);
-        skillart(P.role, i, r.x + 4, r.y + 3, r.w - 8, 34, 1);
-        if (A.pending == i)
-            frame(r.x, r.y, r.w, r.h, GOLD, 1, 2);
-        fmt(r.x, r.y + 37, r.w, 27, 14, PAPER, F_BOLD, 1, L"%lc  %ls", L"QER"[i], h->skill[i]);
+        skill_tile(i,r);
         if(inside(r)){
             float tw=fminf(870,text_width(h->desc[i],15,F_UI)+32);
             panel(640-tw*.5f,591,tw,31);
@@ -901,8 +1170,17 @@ static void shop(void) {
         float x = 239 + i * 268;
         int max = u->items[i] >= 4, cost = item_cost(u, i), can = !max && u->gold >= cost;
         panel(x, 239, 247, 223);
-        box(x, 239, 247, 3, i == 0 ? RED : i == 1 ? GOLD : JADE, 1);
-        glyph((int[]){0, 6, 4}[i], x + 33, 280, 40, GOLD);
+        uint32_t tone = i == 0 ? RED : i == 1 ? GOLD : JADE;
+        float hot = hover(x,239,247,223);
+        gradient(x+1,240,245,100,tone,.13f+.18f*hot,tone,0,1);
+        frame(x+.5f,239.5f,246,222,tone,.9f*hot,1.5f);
+        box(x,239,247,3,tone,.86f);
+        glow(x+34,280,31,38,tone,.32f+.24f*hot);
+        glyph((int[]){0, 6, 4}[i], x + 33, 280, 40, tone);
+        for(int k=0;k<4;k++) {
+            diamond(x+155+k*21,320,6,0x496362,1);
+            diamond(x+155+k*21,320,4.5f, k<u->items[i] ? tone : INK, 1);
+        }
         fmt(x + 60, 257, 171, 44, 25, PAPER, F_SERIF, 0, L"%ls", itemNames[i]);
         fmt(x + 16, 305, 218, 30, 14, MUTED, F_UI, 0, L"品阶   %d / 4", u->items[i]);
         txt(itemDesc[i], x + 15, 341, 220, 36, 13, PAPER, F_UI, 0);
@@ -942,7 +1220,7 @@ static void scoreboard(void) {
         uint32_t c = teamColor[t];
         fmt(x, 184, 494, 38, 21, c, F_BOLD, 0, L"%ls   %d 击败  ·  %d 推塔", t ? L"敌方" : L"我方",
             G.kills[t], G.towers[t]);
-        rule(x, 232, 491);
+        gradient(x,231,491,2,c,.85f,c,.08f,0);
         txt(L"英雄 / 等级", x + 8, 238, 185, 22, 12, MUTED, F_UI, 0);
         txt(L"击败 / 阵亡 / 助攻", x + 190, 238, 153, 22, 12, MUTED, F_UI, 1);
         txt(L"补刀", x + 390, 238, 84, 22, 12, MUTED, F_UI, 2);
@@ -950,7 +1228,10 @@ static void scoreboard(void) {
             int id = t * 5 + i;
             Unit *u = &G.u[id];
             float y = 270 + i * 58;
-            box(x, y, 490, 51, id == 0 ? 0x264541 : 0x1b2c2e, .95f);
+            float hot = hover(x,y,490,51);
+            box(x, y, 490, 51, id == 0 ? 0x224641 : 0x15292c, .95f);
+            gradient(x,y,490,51,c,.035f+.11f*hot,c,.02f,0);
+            box(x,y,2,51,id == 0 ? GOLD : c,id == 0 ? 1 : .47f+hot*.44f);
             portrait(u->role, x + 4, y + 4, 43, 43, .24f, alive(u) ? 1 : .4f);
             fmt(x + 57, y + 2, 165, 27, 15, PAPER, F_BOLD, 0, L"%ls  %ls", heroes[u->role].name,
                 id ? L"" : L"· 你");
@@ -965,19 +1246,48 @@ static void scoreboard(void) {
 }
 static void result(void) {
     int won = G.winner == 0;
-    box(0, 0, 1280, 720, DEEP, .78f);
-    modal(312, 97, 656, 521,
-          won ? L"V I C T O R Y    /    A F T E R   A C T I O N"
-              : L"D E F E A T    /    A F T E R   A C T I O N",
-          won ? L"敌方水晶已破" : L"我方水晶失守");
-    txt(won ? L"胜  利" : L"战  败", 341, 209, 596, 99, 70, won ? GOLD : RED, F_SERIF, 1);
-    fmt(332, 314, 616, 37, 18, PAPER, F_UI, 1, L"%ls  ·  %ls难度  ·  用时 %02d:%02d", heroes[P.role].name,
-        diffs[A.difficulty], (int)G.time / 60, (int)G.time % 60);
-    rule(352, 371, 576);
-    fmt(347, 387, 586, 34, 19, PAPER, F_BOLD, 1, L"个人战绩    %d / %d / %d       补刀    %d", P.kills,
-        P.deaths, P.assists, P.cs);
-    fmt(347, 430, 586, 29, 15, MUTED, F_UI, 1, L"双方击败   %d : %d      我方推塔   %d / 6", G.kills[0],
-        G.kills[1], G.towers[0]);
+    uint32_t accent = won ? GOLD : RED;
+    float age = A.menu.screen == REPORT ? A.menu.screenAge : 1;
+    float arrive = smooth(age/.33f);
+    box(0,0,1280,720,DEEP,.66f);
+    panel(226,91,828,521);
+    gradient(227,92,826,330,won ? 0x204f59 : 0x522631,.57f,DEEP,0,1);
+    corners(227,92,826,519,30,GOLD,.85f);
+    cursor_clip(250,115,274,354);
+    illustration(P.role,250,115,274,354,-22*(1-arrive));
+    gradient(250,344,274,125,DEEP,0,DEEP,.98f,1);
+    clip_end();
+    frame(250,115,274,354,GOLD,.66f,1);
+    corners(251,116,272,352,17,GOLD,.87f);
+    txt(heroes[P.role].name,270,402,140,51,32,PAPER,F_SERIF,0);
+    fmt(367,413,136,35,16,GOLD,F_BOLD,2,L"%ls  Lv.%d",heroes[P.role].role,P.level);
+    glow(662,181,213,93,accent,.13f);
+    txt(won ? L"胜 利" : L"战 败",560,121,234,86,62,accent,F_SERIF,0);
+    txt(won ? L"敌方水晶已破" : L"我方水晶失守",743,138,261,31,20,PAPER,F_SERIF,2);
+    fmt(718,174,286,26,14,MUTED,F_UI,2,L"%ls难度   ·   用时  %02d:%02d",
+        diffs[A.difficulty], (int)G.time/60, (int)G.time%60);
+    rule(567,222,438);
+    txt(L"个人战绩",566,235,230,31,17,GOLD,F_BOLD,0);
+    const wchar_t *names[] = {L"击败",L"阵亡",L"助攻",L"补刀"};
+    int stats[] = {P.kills,P.deaths,P.assists,P.cs};
+    for (int i=0;i<4;i++) {
+        float x=563+112*i, k=smooth((age-.06f*i)/.27f);
+        if (i) line(x-1,281,x-1,336,GOLD,.24f,1);
+        fmt(x,269+9*(1-k),110,51,35,PAPER,F_NUM,1,L"%d",stats[i]);
+        txt(names[i],x,318,110,26,14,MUTED,F_UI,1);
+    }
+    int total=G.kills[0]+G.kills[1];
+    float share=total ? (float)G.kills[0]/total : .5f;
+    fmt(567,366,216,33,17,JADE,F_BOLD,0,L"我方   %d",G.kills[0]);
+    fmt(790,366,215,33,17,RED,F_BOLD,2,L"%d   敌方",G.kills[1]);
+    txt(L"击败",701,366,170,33,14,PAPER,F_UI,1);
+    box(567,404,438,5,0x2c4448,1);
+    box(567,404,438*share*arrive,5,JADE,1);
+    box(1005-438*(1-share)*arrive,404,438*(1-share)*arrive,5,RED,1);
+    diamond(567+438*share,406,5,PAPER,arrive);
+    fmt(567,418,216,32,14,MUTED,F_UI,0,L"推塔   %d / 6",G.towers[0]);
+    fmt(789,418,216,32,14,MUTED,F_UI,2,L"推塔   %d / 6",G.towers[1]);
+    rule(250,487,780);
     area_button(reportHome,L"返回主界面",0);
     area_button(reportStats,L"查看全局战绩",0);
     area_button(reportAgain,L"再来一局 · 重新选将",1);
@@ -1072,17 +1382,21 @@ void ui_draw(void) {
             if(alpha<1)opacity_end();
         }
     }
-    if (A.overlay == GUIDE)
-        guide();
-    else if (A.overlay == SHOP)
-        shop();
-    else if (A.overlay == PAUSED)
-        pause_ui();
-    else if (A.overlay == LEAVE)
-        confirm_leave();
-    else if (A.overlay == SCORE)
-        scoreboard();
-
+    if (A.overlay != NONE) {
+        /* Fade the whole dialog, including its scrim. Tab comes up faster than
+           a menu. Never nest the shared Direct2D layer inside the HUD fade. */
+        float t = A.menu.overlay == A.overlay ? A.menu.overlayAge : 1;
+        float alpha = .32f + .68f * smooth(t/(A.overlay == SCORE ? .10f : .16f));
+        if (alpha < 1) opacity_begin(alpha);
+        switch (A.overlay) {
+        case GUIDE: guide(); break;
+        case SHOP: shop(); break;
+        case PAUSED: pause_ui(); break;
+        case LEAVE: confirm_leave(); break;
+        case SCORE: scoreboard(); break;
+        }
+        if (alpha < 1) opacity_end();
+    }
 }
 void ui_reset(void) {
     memset(&A, 0, sizeof A);
@@ -1101,6 +1415,7 @@ static void prepare_session(uint32_t seed,int staged) {
     invalidate_shroud();
     if(staged)game_prepare_match(&G,A.selected,A.difficulty,seed);
     else game_init(&G, A.selected, A.difficulty, seed);
+    hud_reset();
     A.screen = MATCH;
     A.overlay = NONE;
     A.hoverUnit = A.pending = -1;
@@ -1155,6 +1470,11 @@ static void finale_tick(float dt) {
     A.zoom = A.endZoom + (2.40f - A.endZoom) * k;
     V target = add(A.endFrom, mul(sub(add(core, vec(0, -46)), A.endFrom), k));
     float b = A.sceneTime - CORE_BREAK;
+    if (b >= 0) {
+        /* Pull back with the pressure wave, then settle on the socket. */
+        float u = clampf(b/.68f, 0, 1);
+        A.zoom -= .18f*sinf(3.14159f*u) + .08f*u;
+    }
     if (b >= 0 && b < .42f)
         target = add(target, mul(vec(sinf(b * 81), cosf(b * 69)), (1 - b / .42f) * 3.8f));
     camera(target, -1);
@@ -1488,6 +1808,7 @@ void ui_blur(void) {
 }
 void ui_tick(float dt) {
     A.clock += dt;
+    menu_tick(dt);
     if (A.screen == VERSUS) {
         float old = A.sceneTime;
         A.sceneTime += dt;
@@ -1553,6 +1874,7 @@ void ui_tick(float dt) {
                 }
     }
     game_step(&G, dt, wasAlive ? in : (Input){0});
+    hud_tick(dt);
     if (G.winner >= 0) {
         enter_finale();
         return;

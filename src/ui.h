@@ -4,10 +4,26 @@
 enum { HOME, DRAFT, MATCH, VERSUS, FINALE, REPORT, TRAINING, OPENING };
 enum { NONE, GUIDE, PAUSED, SHOP, SCORE, LEAVE };
 typedef struct {
+    V point;
+    float dt;
+} PointerSample;
+typedef struct {
+    int screen, overlay, fromRole;
+    float screenAge, overlayAge;
+    PointerSample trail[10];
+} MenuMotion;
+typedef struct {
+    int casts[3], score[2], gold;
+    float cooldown[3], castPulse[3], readyPulse[3], scorePulse[2], goldPulse;
+    float hp, trailHp, damageHold;
+} HudMotion;
+typedef struct {
     Game g;
     int screen, overlay, guideBack, selected, difficulty, muted, fullscreen, requestFull, quit, hoverUnit,
         view, held[256], guidePage, pending, panConsumed;
-    float mx, my, clock, selectedAt, zoom, hoverTime, deathShade;
+    float mx, my, clock, selectedAt, zoom, deathShade;
+    MenuMotion menu;
+    HudMotion hud;
     V cam, endFrom, practiceAim;
     int practiceQueued;
     float sceneTime, endZoom, hudBirthAge;

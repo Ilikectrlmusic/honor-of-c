@@ -6,7 +6,7 @@ Add-Type -AssemblyName PresentationCore
 $assets=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\assets'))
 $output=[IO.Directory]::CreateDirectory((Join-Path $assets 'runtime-art'))
 foreach($name in ('units','motion-0','motion-1','motion-2','motion-3','motion-4','ultimate',
-                  'portraits-silk','portraits-iron','title-landscape','title-swordsman','domains',
+                  'elements','portraits-silk','portraits-iron','title-landscape','title-swordsman','domains',
                   'domain-props','result-crests','roster-busts')){
     if($Only.Count -and $name -notin $Only){continue}
     $src=[IO.File]::OpenRead((Join-Path $assets "$name.png"))

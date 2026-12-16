@@ -66,7 +66,40 @@ static void hit_frame(int role, int kind) {
     assert(v->hp < hp);
 }
 
+/* Walk away immediately after casting. A wave/dragon must still follow its
+   original path, with one audible accent and one impact per predicted seal. */
+static void seal_motion(void) {
+    for (int role = 5; role < HERO_COUNT; role++) {
+        game_training(&g, role);
+        V origin = g.u[0].pos, aim = add(origin, vec(314,-126)), centers[5];
+        V dir = norm(sub(aim,origin));
+        float radius;
+        int n = hero_seals(role,origin,aim,g.u[0].face,centers,&radius);
+        assert(n > 0 && game_cast(&g,0,2,aim));
+        int seen = 0, contacts = 0;
+        for (int frame = 0; frame < 190; frame++) {
+            for (int i = 0; i < MAXFX; i++) {
+                const Fx *f = &g.fx[i];
+                if (!f->live || (f->kind != FX_ULT_CAST && f->kind != FX_ULT_IMPACT)) continue;
+                int k = f->seal.index;
+                assert(k >= 0 && k < n && f->size == radius && f->n == role);
+                assert(dist(f->seal.direction,dir)<.001f && dist(f->a,centers[k])<.001f);
+                if (f->kind == FX_ULT_CAST)
+                    assert(dist(f->b,k ? centers[k-1] : origin)<.001f);
+                else seen |= 1<<k;
+            }
+            for (int i = 0; i < g.soundN; i++)
+                if (g.sound[i] == S_THUNDER + role - 5) contacts++;
+            assert(seen == (1<<contacts)-1);
+            g.soundN = 0;
+            game_step(&g,tick,(Input){0,1,0});
+        }
+        assert(contacts == n && dist(origin,g.u[0].pos)>20);
+        assert(!effects(FX_ULT_IMPACT,role) && !effects(FX_ULT_CAST,role));
+    }
+}
 int main(void) {
+    seal_motion();
     for (int role=0;role<HERO_COUNT;role++) {
         duel(role);
         game_order(&g,g.u[5].pos,5,0);
@@ -152,6 +185,6 @@ int main(void) {
     for (int i = 0; i < 70; i++)
         game_step(&g, tick, still);
     assert(!projectiles(0) && g.u[5].hp == 5000);
-    puts("motion checks passed: strides, 13 attack contacts, cancellation and 10 ultimate timelines");
+    puts("motion checks passed: strides, 13 attack contacts, cancellation, 10 ultimate timelines and 13 seal cues");
     return 0;
 }

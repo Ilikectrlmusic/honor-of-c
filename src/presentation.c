@@ -118,87 +118,218 @@ static void shard(float x, float y, float r, float angle, unsigned light, unsign
     poly(f, 3, light, alpha);
     line(x - dx, y - dy, x + nx, y + ny, 0xfff4da, alpha * .85f, 1);
 }
+/* Shared cut lines in the original 256px tower sprite. The bright seams
+   drawn before impact become the edges of real, independently tumbling art. */
+typedef struct {
+    int count;
+    float points[16];
+    float dx, dy, lift, flight, spin;
+} Facet;
+static const Facet crystal[] = {
+    {4, {128,2, 149,43, 131,37, 114,47},                        -158,  31, 90, 1.13f,  4.8f},
+    {5, {114,47, 131,37, 123,64, 106,79, 93,65},                  -91, -54, 76,  .94f, -6.1f},
+    {6, {131,37, 149,43, 162,65, 145,65, 126,88, 123,64},        162, -26, 95, 1.06f,  5.7f},
+    {4, {123,64, 126,88, 116,97, 106,79},                       -113,  47, 94,  .87f, -3.4f},
+    {5, {162,65, 154,102, 142,97, 126,88, 145,65},               108,  36, 76, 1.19f,  3.2f},
+    {6, {93,65, 106,79, 116,97, 106,116, 97,107, 92,88},        -177, -12, 64,  .89f,  7.1f},
+    {6, {106,116, 116,97, 126,88, 132,105, 129,121, 119,132},    -74,  38, 59,  .76f, -3.7f},
+    {7, {126,88, 142,97, 154,102, 151,116, 137,128, 129,121, 132,105},
+                                                                    87, -43, 65,  .95f,  5.5f},
+    {5, {84,77, 101,99, 93,106, 82,112, 76,98},                -128,  -8, 41,  .68f, -4.4f},
+    {6, {82,112, 93,106, 101,99, 106,116, 97,130, 83,124},       -57, -38, 42,  .82f,  4.5f},
+    {5, {171,78, 181,99, 177,111, 166,101, 155,98},              193,  18, 51,  .79f, -6.9f},
+    {6, {155,98, 166,101, 177,111, 173,122, 160,129, 151,116},    66,  52, 47,  .92f,  3.4f}
+};
+static void charge_core(int id, float x, float y, float s, float t, float q, unsigned c, unsigned light) {
+    float cx = x, cy = y + 88*s;
+    /* The branches run from the heart to the tip and both side spires. */
+    static const float seams[][12] = {
+        {126,88, 123,64, 131,37, 114,47, 106,43, 106,43},
+        {126,88, 116,97, 106,79, 123,64, 123,64, 123,64},
+        {126,88, 142,97, 154,102, 166,101, 177,111, 177,111},
+        {126,88, 145,65, 158,65, 158,65, 158,65, 158,65},
+        {126,88, 132,105, 129,121, 119,132, 119,132, 119,132},
+        {116,97, 106,116, 100,101, 93,106, 82,112, 82,112},
+        {123,64, 131,37, 149,43, 149,43, 149,43, 149,43}
+    };
+    float pulse = q * (.85f + .15f * sinf(t * 20));
+    glow(x, cy, 192*s, 204*s, c, pulse * .83f);
+    glow(x, y + 211*s, 156*s, 62*s, c, .22f + .62f * pulse);
+    for (int i = 0; i < 16; i++) {
+        float a = i * 2.39996f + .38f * t, length = (65 + hash(i) * 188) * s * q;
+        ray(cx, cy, a, length, s*(5 + 14*hash(i+19)), light, pulse * (.18f + .34f * hash(i + 37)));
+    }
+    sprite(id, x, y + 256*s*.966f, 256*s, 1, 0);
+    if (q <= 0)
+        return;
+    for (int i = 0; i < 7; i++) {
+        const float *path = seams[i];
+        for (int j = 0; j < 5; j++, path += 2) {
+            float u = sat(q * 7.6f - i * .48f - j);
+            if (!u) break;
+            float ax = x + (path[0] - 128)*s, ay = y + path[1]*s;
+            float bx = ax + (path[2]-path[0])*s*u, by = ay + (path[3]-path[1])*s*u;
+            line(ax, ay, bx, by, 0x321a34, q * .79f, 3.9f*s);
+            line(ax, ay, bx, by, 0xfff5c7, .62f + pulse * .38f, (.6f + pulse * 1.4f)*s);
+        }
+    }
+    for (int i = 0; i < 33; i++) {
+        float k = fmodf(t * .94f + hash(i + 13), 1), ang = i * 2.39996f + k * 1.21f;
+        float r = (1 - k) * (115 + hash(i + 5) * 119) * s;
+        float xx = cx + cosf(ang) * r, yy = cy + sinf(ang) * r * .77f;
+        star(xx, yy, (1.7f + hash(i + 17)*2.4f) * s, i%3 ? light : GOLD, q * sinf(k*3.14159f));
+    }
+    glow(x, cy, 54*s, 78*s, light, .72f*pulse);
+    glow(x, cy, 189*s, 9*s, 0xffefcd, q*q);
+    star(x, cy, 19*s*pulse, 0xfffee9, pulse);
+}
+
+static void ruin(int id, V foot, float z, float b, unsigned c, unsigned light) {
+    /* Split the socket on two jagged fault lines instead of three rectangular
+       strips. It buckles under the blast and hits the ground once. */
+    static const float left[] = {2,98, 76,98, 83,124, 97,130, 106,116, 96,160, 106,174, 84,202, 93,220, 83,254, 2,254};
+    static const float middle[] = {106,116, 119,132, 129,121, 137,128, 151,116, 159,151, 142,177, 165,204, 159,222,
+                                    174,254, 83,254, 93,220, 84,202, 106,174, 96,160};
+    static const float right[] = {151,116, 160,129, 173,122, 180,98, 254,98, 254,254, 174,254, 159,222, 165,204,
+                                  142,177, 159,151};
+    float x = foot.x, y = foot.y, u = ease(b/.46f), s = 151*z/256;
+    float hit = sinf(sat((b - .46f)/.22f)*3.14159f);
+    float sink = (11*u - 3*hit) * z;
+    glow(x, y, 158*z, 59*z, 0x0f1018, .91f);
+    unit_piece(id, left, 11, 128, 247, x-6*z*u, y+sink*.64f, s, -.21f*u);
+    unit_piece(id, right, 11, 128, 247, x+6*z*u, y+sink*.64f, s, .24f*u);
+    unit_piece(id, middle, 15, 128, 247, x, y+sink, s, -.05f*u);
+    glow(x, y-(69-10*u)*z, 65*z, 28*z, 0x1b1022, u*.84f);
+    glow(x, y-(69-10*u)*z, 47*z, 19*z, c, .2f + .65f*(1-u));
+    for (int j = 0; j < 9; j++) {
+        float xx = x + (j-4)*5*z, yy = y - (69-11*u+hash(j)*4)*z;
+        shard(xx, yy, (3+5*hash(j+18))*z, 1.1f+hash(j+27), light, c, .9f);
+    }
+}
+
+/* A facet keeps its original texels. Ballistic flight, spin and a small
+   landing bounce use absolute scene time, so skipping frames is harmless. */
+static void fly_facets(int id, V foot, float z, float b, int back, unsigned light) {
+    float s = 151*z/256;
+    for (int i = 0; i < (int)(sizeof crystal / sizeof *crystal); i++) {
+        const Facet *f = &crystal[i];
+        if ((f->dy < 0) != back) continue;
+        float px = 0, py = 0;
+        for (int j = 0; j < f->count; j++) {
+            px += f->points[2*j]; py += f->points[2*j+1];
+        }
+        px /= f->count; py /= f->count;
+        float u = sat(b/f->flight), v = sat((b-f->flight)/.18f), bounce = 4*v*(1-v);
+        float start = foot.y+(py-247)*s, floor = foot.y+f->dy*z;
+        float x = foot.x + (px-128)*s + f->dx*z*(u*(1.6f-.6f*u) + .049f*v);
+        float y = start + (floor-start)*u - (4*f->lift*u*(1-u) + bounce*11)*z;
+        float spin = f->spin*(u + .072f*v), ratio = s*(1-.42f*ease(u));
+        oval(x, floor+4*z, 12*z, 4*z, 0x14131d, .42f*u, 1, 0);
+        if (u < .85f) {
+            float fade = 1 - u/.85f;
+            line(x, y, x - f->dx*.125f*z*fade, y + (f->lift*(1-2*u)-24)*z*.38f*fade,
+                 light, .56f*fade, 3.6f*z);
+            glow(x, y, 26*z, 23*z, light, .68f*fade);
+        }
+        unit_piece(id, f->points, f->count, px, py, x, y, ratio, spin);
+        if (v > 0 && v < 1)
+            star(x, floor, 6*z*bounce, 0xffefd1, bounce);
+    }
+}
+
+static void rupture(V foot, float z, float b, unsigned mid, unsigned bright, unsigned dark) {
+    float x = foot.x, y = foot.y - 94*z;
+    float blast = 1 - ease(b / .52f), plume = 1 - ease(b / 1.17f);
+    if (blast > 0) {
+        for (int i = 0; i < 30; i++) {
+            float a = i * 2.39996f, co = cosf(a), si = sinf(a);
+            float len = (85 + 225*hash(33+i))*z*(1 + b), w = (1 + hash(i)*5)*z;
+            ray(x, y, a, len, w*2.7f, i%3 ? bright : 0xffdf92, .79f*blast*blast);
+            line(x+co*len*.29f, y+si*len*.29f, x+co*len*.7f, y+si*len*.7f,
+                 0xfff5d8, .52f*blast*blast, z);
+        }
+        glow(x, y, 141*z, 135*z, bright, .96f*blast);
+        glow(x, y, 260*z, 13*z, 0xfff8da, blast);
+        star(x, y, 56*z*blast, 0xffffeb, blast);
+    }
+    /* Translucent dust rolls out along the floor; the central column thins
+       and lifts. No fullscreen white rectangle on the contact frame. */
+    if (plume > 0) {
+        float r = (24 + 172*(1 - (1-b)*(1-b)))*z;
+        for (int i = 0; i < 13; i++) {
+            float a = i*TAU/13, size = r*(.26f+.21f*hash(i+52));
+            glow(x + cosf(a)*r, foot.y + sinf(a)*r*.28f - b*23*z, size, size*.57f,
+                 i%3 ? 0xe4c49a : 0x5f4940, .52f*plume);
+        }
+        float w = (9+55*plume)*z;
+        glow(x, y-62*z, w*1.35f, 208*z, mid, .77f*plume);
+        glow(x, y-36*z, w*.42f, 164*z, 0xfffae6, .91f*plume);
+    }
+    for (int i = 0; i < 36; i++) {
+        float a = i * 2.39996f, u = sat(b / (.57f+.64f*hash(i+91)));
+        float dx = cosf(a)*(73 + 154*hash(i+39)), dy = sinf(a)*(44 + 56*hash(i+67));
+        float xx = x + dx*z*u*(1.69f-.69f*u), ground = foot.y + dy*z;
+        float yy = y + (ground-y)*u - (36+114*hash(i+18))*z*4*u*(1-u);
+        float alpha = i%3 ? 1 - ease((u-.6f)/.4f) : 1;
+        if (alpha > 0)
+            shard(xx, yy, (2.2f+5*hash(i+31))*z*(1-.36f*u), a + u*(i%2 ? 6 : -5), bright, dark, alpha);
+    }
+    if (b < 1.8f) {
+        for (int i = 0; i < 61; i++) {
+            float u = sat(b / (.64f+hash(i+47)*1.16f)), a = i*2.39996f;
+            if (u == 1) continue;
+            float r = (29 + 176*hash(i+50))*z*(1-(1-u)*(1-u));
+            float xx = x+cosf(a)*r, yy = y+sinf(a)*r*.75f-46*z*u;
+            line(xx, yy, xx-cosf(a)*14*z*(1-u), yy-sinf(a)*14*z*(1-u), bright, 1-u, 1.1f*z);
+            star(xx, yy, (1.1f+hash(i+10)*1.54f)*z, 0xffedbe, 1-u);
+        }
+    }
+}
+
+/* Ground debris and the pressure front belong below surviving units. */
+void present_core_floor(V feet, float z, int team, float t) {
+    float b = t - CORE_BREAK;
+    if (b < 0) return;
+    float spread = ease(b/.37f);
+    effect_stamp(8, feet.x, feet.y, (120+214*spread)*z, (61+112*spread)*z, 0, .91f);
+    glow(feet.x, feet.y, 170*z, 83*z, 0x16111c, .74f*spread);
+    for (int i = 0; i < 2; i++) {
+        float u = sat((b-i*.12f)/.83f), r = (22 + 216*u*(2-u))*z;
+        if (u <= 0 || u >= 1) continue;
+        unsigned c = team ? 0xff8467 : 0x72deff;
+        for (int j = 0; j < 21; j++) {
+            float angle = j*TAU/21 + .23f*i;
+            float x = feet.x+cosf(angle)*r, y = feet.y-8*z+sinf(angle)*r*.33f;
+            glow(x, y, r*.22f, r*.085f, c, (1-u)*(.65f+.3f*hash(j)));
+        }
+        oval(feet.x, feet.y-8*z, r, r*.33f, i ? c : 0xfff1d7, 1-u, 0, (3-2*u)*z);
+    }
+}
 void present_core(V feet, float z, int team, float t) {
-    unsigned bright = team ? 0xff917d : 0x86ebff, mid = team ? 0xf34454 : 0x50aeff,
+    unsigned bright = team ? 0xff967e : 0x86ebff, mid = team ? 0xf34454 : 0x50aeff,
              dark = team ? 0x8b2339 : 0x275ba0;
-    float sz = 151 * z, x = feet.x, y = feet.y - sz * .966f, cc = y + sz * .34f, b = t - CORE_BREAK;
+    float b = t - CORE_BREAK, q = ease((t-.41f)/(CORE_BREAK-.41f));
+    float dim = .14f + .37f*q - .19f*ease(b/.82f);
     int id = team ? 11 : 6;
+    box(0, 0, 1280, 720, 0x0a1120, dim);
+    gradient(0, 0, 1280, 181, 0x061021, .69f*q, 0x061021, 0, 1);
+    gradient(0, 482, 1280, 238, 0x061021, 0, 0x061021, .72f*q, 1);
     if (b < 0) {
-        float charge = ease((t - .48f) / .97f);
-        float shake = charge * charge * 3.5f * z;
-        x += shake * sinf(t * 87);
-        oval(x, feet.y - sz * .09f, sz * .39f, sz * .12f, mid, .17f + .23f * charge, 1, 0);
-        sprite(id, x, feet.y, sz, 1, 0);
-        for (int k = 0; k < 12; k++) {
-            float q = TAU * k / 12.f, r = (15 + 31 * hash(k)) * z * charge;
-            line(x + cosf(q) * 4 * z, cc + sinf(q) * 7 * z, x + cosf(q) * r, cc + sinf(q) * r, bright,
-                 charge * .76f, 1.2f * z);
-        }
-        float crack[] = {-.09f, .14f, -.031f, .23f, -.053f, .27f, .003f, .33f, -.019f, .37f, .07f, .47f};
-        for (int i = 0; i < 5; i++)
-            line(x + crack[i * 2] * sz, y + crack[i * 2 + 1] * sz, x + crack[i * 2 + 2] * sz,
-                 y + crack[i * 2 + 3] * sz, 0xfff9dc, charge, 2.35f * z);
-        for (int i = 0; i < 18; i++) {
-            float k = fmodf(t * .95f + hash(i + 23), 1), ang = i * 2.399f;
-            star(x + cosf(ang) * (1 - k) * 105 * z, cc + sinf(ang) * (1 - k) * 63 * z, 2.2f * z * charge,
-                 bright, charge * sinf(k * 3.14159f));
-        }
+        float shake = q*q*2.4f*z, s = 151*z/256;
+        charge_core(id, feet.x + shake*sinf(t*87), feet.y - 247.296f*s + shake*.56f*cosf(t*67),
+                    s, t, q, mid, bright);
         return;
     }
-    /* The base is cut from the actual destroyed tower, not a generic blast sprite. */
-    float settle = ease(b / .52f);
-    for (int i = 0; i < 3; i++) {
-        float sx = i * 85.f, sw = i == 2 ? 86 : 85, h = 136 * sz / 256;
-        art(ART_UNITS, x - sz * .5f + sx * sz / 256 + (i - 1) * 4 * z * settle,
-            y + sz * 120 / 256 + (i == 1 ? 12 : 4) * z * settle, sw * sz / 256, h, (id % 6) * 256 + sx,
-            (id / 6) * 256 + 120, sw, 136, 1, 0);
-    }
-    /* Jagged low splinters still embedded in the split socket. */
-    for (int i = 0; i < 7; i++) {
-        float ox = (-.205f + i * .067f) * sz,
-              ground = y + sz * (.49f + .012f * hash(120 + i)) + 2 * z * settle;
-        float top = ground - sz * (.023f + .052f * hash(141 + i));
-        float facet[] = {x + ox - 4 * z, ground,    x + ox + z * (hash(i) - .5f) * 6, top,
-                         x + ox + 5 * z, ground + z};
-        poly(facet, 3, dark, .98f);
-        line(facet[0], facet[1], facet[2], facet[3], bright, .9f, 1.4f * z);
-    }
-    if (b < .7f)
-        glow(x, cc, 135 * z, 100 * z, bright, .83f * (1 - ease(b / .7f)));
-    for (int i = 0; i < 28; i++) {
-        float ang = TAU * hash(i + 4), life = .72f + .57f * hash(i + 91), u = sat(b / life);
-        float dx = cosf(ang) * (43 + 93 * hash(i + 39)), dy = sinf(ang) * (18 + 55 * hash(i + 67));
-        float xx = x + dx * z * (1 - (1 - u) * (1 - u)), ground = feet.y + dy * z;
-        float yy = cc + (ground - cc) * u - (42 + 94 * hash(i + 18)) * z * 4 * u * (1 - u);
-        shard(xx, yy, (i < 9 ? 8.8f : 3.9f) * z * (.68f + hash(i + 31)) * (1 - .38f * u),
-              ang + u * (i % 2 ? 5 : -4), bright, dark, i < 14 ? 1 : 1 - .72f * u);
-    }
-    for (int i = 0; i < 3; i++) {
-        float u = sat((b - i * .072f) / (.78f + i * .06f));
-        if (u > 0 && u < 1)
-            oval(x, feet.y - 15 * z, (15 + 156 * u) * z, (8 + 50 * u) * z, i == 0 ? 0xffead6 : bright,
-                 (1 - u) * .91f, 0, (1 - u) * 5 * z + .8f);
-    }
-    for (int i = 0; i < 38; i++) {
-        float u = sat(b / (.45f + hash(i + 74) * .9f)), ang = i * 2.399f,
-              dist = (25 + 116 * hash(i + 50)) * z;
-        float ex = x + cosf(ang) * dist * u, ey = cc + sinf(ang) * dist * u + 18 * z * u * u;
-        line(ex, ey, ex - cosf(ang) * 11 * z * (1 - u), ey - sinf(ang) * 11 * z * (1 - u),
-             i % 3 ? bright : 0xffedb0, (1 - u), 1.3f * z);
-    }
-    if (b < .35f) {
-        float a = 1 - sat(b / .35f);
-        star(x, cc, (26 + 31 * (1 - a)) * z, 0xfff1d4, a);
-        box(0, 0, 1280, 720, 0xffedd6, .6f * a * a);
-    }
+    fly_facets(id, feet, z, b, 1, bright);
+    ruin(id, feet, z, b, mid, bright);
+    fly_facets(id, feet, z, b, 0, bright);
+    rupture(feet, z, b, mid, bright, dark);
 }
 static void gilt_text(const wchar_t *s, float cy, float scale, int won, float a) {
     float size = 4 * roundf(98 * scale / 4), h = 124 * scale, y = cy - h / 2;
     label(s, 324, y + 4 * scale, 632, h, size, won ? 0x62431f : 0x55202a, a, F_BOLD, 1);
-    label(s, 322, y, 636, h, size, won ? 0xf5d071 : 0xe3aeb2, a, F_BOLD, 1);
-    cursor_clip(320, y, 640, h * .53f);
-    label(s, 322, y, 636, h, size, won ? 0xfff7ce : 0xffe9df, a, F_BOLD, 1);
-    clip_end();
+    foil_label(s, 322, y, 636, h, size, won ? 0xfff7ce : 0xffe9df, won ? 0xf5c454 : 0xde959d,
+               a, F_BOLD, 1);
 }
 void present_ending(int won, float t) {
     float age = t - CREST_AT;
@@ -225,9 +356,18 @@ void present_ending(int won, float t) {
               yy = cy + (hash(i + 21) - .5f) * 225 - u * u * 77;
         star(xx, yy, (1.2f + hash(i + 51) * 2.4f), i % 3 ? c : 0xffdb95, f * sinf(u * 3.14159f));
     }
-    float w = 1130 * sc, h = (won ? 417 : 393) * sc;
+    float unfold = ease(age / .41f);
+    float w = 1130 * sc * (.61f + .39f * unfold), h = (won ? 417 : 393) * sc;
     art(ART_CRESTS, cx - w / 2, cy - h / 2, w, h, 0, won ? 0 : 512, 1536, 512, f, 0);
-    gilt_text(won ? L"胜利" : L"失败", cy + 6 * sc, sc, won, f);
+    float sweep = sat((age-.18f)/.59f);
+    if (sweep > 0 && sweep < 1) {
+        for (int j = -1; j <= 1; j += 2) {
+            float x = cx+j*w*(.09f+.36f*sweep), y = cy+sc*(37 - 129*sweep*sweep);
+            glow(x, y, 94, 45, c, .66f*sinf(3.14159f*sweep));
+            star(x, y, 11*sinf(3.14159f*sweep), 0xfff3bd, .88f);
+        }
+    }
+    gilt_text(won ? L"胜利" : L"失败", cy + 6 * sc, sc, won, ease((age-.09f)/.32f));
     label(won ? L"V I C T O R Y" : L"D E F E A T", 415, cy + 59 * sc, 450, 28 * sc, 19,
           won ? 0xffe6a6 : 0xffcfc4, f, F_NUM, 1);
     if (t >= CONTINUE_AT) {

@@ -15,6 +15,13 @@ static ID2D1Factory *factory;
 static ID2D1RenderTarget *rt;
 static ID2D1HwndRenderTarget *hw;
 static ID2D1SolidColorBrush *brush;
+static ID2D1BitmapBrush *unitBrush;
+enum { MAX_AURAS = 64 };
+static struct {
+    uint32_t rgb;
+    ID2D1RadialGradientBrush *brush;
+} auras[MAX_AURAS];
+static int nextAura;
 static IDWriteFactory *dw;
 static IWICImagingFactory *wic;
 static IWICBitmap *canvas;
@@ -207,10 +214,18 @@ int draw_init(HWND wnd, int w, int h) {
     for (int i = 0; i < ART_COUNT; i++)
         if (!load(i))
             return 0;
+    if (FAILED(rt->lpVtbl->CreateBitmapBrush(rt, images[ART_UNITS], NULL, NULL, &unitBrush)))
+        return 0;
     draw_resize(w, h);
     return 1;
 }
 void draw_close(void) {
+    for (int i = 0; i < MAX_AURAS; i++) {
+        if (auras[i].brush)
+            ID2D1RadialGradientBrush_Release(auras[i].brush);
+        auras[i].brush = NULL;
+    }
+    nextAura = 0;
     for(int i=0;i<RIG_COUNT;i++){
         living_free(actors[i].rig);
         if(actors[i].surface)ID2D1Bitmap_Release(actors[i].surface);
@@ -220,6 +235,9 @@ void draw_close(void) {
         if (fonts[i].f)
             IDWriteTextFormat_Release(fonts[i].f);
     nf = 0;
+    if (unitBrush)
+        ID2D1BitmapBrush_Release(unitBrush);
+    unitBrush = NULL;
     for (int i = 0; i < ART_COUNT; i++)
         if (images[i]) {
             ID2D1Bitmap_Release(images[i]);
@@ -316,7 +334,7 @@ void oval(float x, float y, float rx, float ry, uint32_t c, float a, int fill, f
     else
         ID2D1RenderTarget_DrawEllipse(rt, &e, ink(c, a), s, NULL);
 }
-void poly(const float *p, int n, uint32_t c, float a) {
+static void fill_path(const float *p, int n, ID2D1Brush *paint) {
     ID2D1PathGeometry *geo = NULL;
     ID2D1GeometrySink *s = NULL;
     if (n < 3 || FAILED(ID2D1Factory_CreatePathGeometry(factory, &geo)))
@@ -327,10 +345,27 @@ void poly(const float *p, int n, uint32_t c, float a) {
             ID2D1GeometrySink_AddLine(s, ((D2D1_POINT_2F){p[i * 2], p[i * 2 + 1]}));
         ID2D1GeometrySink_EndFigure(s, D2D1_FIGURE_END_CLOSED);
         ID2D1GeometrySink_Close(s);
-        ID2D1RenderTarget_FillGeometry(rt, (ID2D1Geometry *)geo, ink(c, a), NULL);
+        ID2D1RenderTarget_FillGeometry(rt, (ID2D1Geometry *)geo, paint, NULL);
         ID2D1GeometrySink_Release(s);
     }
     ID2D1PathGeometry_Release(geo);
+}
+void poly(const float *p, int n, uint32_t c, float a) {
+    if (a > 0)
+        fill_path(p, n, ink(c, a));
+}
+void unit_piece(int id, const float *points, int count, float px, float py,
+                float x, float y, float ratio, float angle) {
+    D2D1_MATRIX_3X2_F uv = mat(1, 1, -(id % 6) * 256.f, -(id / 6) * 256.f);
+    ID2D1BitmapBrush_SetTransform(unitBrush, &uv);
+    float c = cosf(angle) * ratio * scale, s = sinf(angle) * ratio * scale;
+    D2D1_MATRIX_3X2_F pose = mat(c, c, ox + x * scale - c * px + s * py,
+                                     oy + y * scale - s * px - c * py);
+    pose._12 = s;
+    pose._21 = -s;
+    ID2D1RenderTarget_SetTransform(rt, &pose);
+    fill_path(points, count, (ID2D1Brush *)unitBrush);
+    transform();
 }
 void gradient(float x, float y, float w, float h, uint32_t c, float a, uint32_t d, float b, int vert) {
     D2D1_GRADIENT_STOP stops[] = {{0, color(c, a)}, {1, color(d, b)}};
@@ -347,23 +382,49 @@ void gradient(float x, float y, float w, float h, uint32_t c, float a, uint32_t 
     }
     ID2D1GradientStopCollection_Release(s);
 }
-/* Soft additive-looking aura, clipped to the ellipse with a zero-alpha edge. */
-void glow(float cx, float cy, float rx, float ry, uint32_t col, float a) {
-    if (rx <= 0 || ry <= 0 || a <= 0)
-        return;
-    D2D1_GRADIENT_STOP stops[] = {{0, color(col, a)}, {.47f, color(col, a * .44f)}, {1, color(col, 0)}};
+/* Stops never vary with radius or brightness. Reuse the device-dependent
+   brushes across particles, and discard them with their render target. */
+static ID2D1RadialGradientBrush *aura(uint32_t col) {
+    for (int i = 0; i < MAX_AURAS && auras[i].brush; i++)
+        if (auras[i].rgb == col)
+            return auras[i].brush;
+    D2D1_GRADIENT_STOP stops[] = {{0, color(col, 1)}, {.47f, color(col, .44f)}, {1, color(col, 0)}};
     ID2D1GradientStopCollection *st = NULL;
     if (FAILED(rt->lpVtbl->CreateGradientStopCollection(rt, stops, 3, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP,
                                                         &st)))
-        return;
+        return NULL;
     ID2D1RadialGradientBrush *br = NULL;
-    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES p = {{cx, cy}, {0, 0}, rx, ry};
-    if (SUCCEEDED(ID2D1RenderTarget_CreateRadialGradientBrush(rt, &p, NULL, st, &br))) {
-        D2D1_ELLIPSE el = {{cx, cy}, rx, ry};
-        ID2D1RenderTarget_FillEllipse(rt, &el, (ID2D1Brush *)br);
-        ID2D1RadialGradientBrush_Release(br);
-    }
+    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES p = {{0, 0}, {0, 0}, 1, 1};
+    HRESULT hr = ID2D1RenderTarget_CreateRadialGradientBrush(rt, &p, NULL, st, &br);
     ID2D1GradientStopCollection_Release(st);
+    if (FAILED(hr)) return NULL;
+    if (auras[nextAura].brush)
+        ID2D1RadialGradientBrush_Release(auras[nextAura].brush);
+    auras[nextAura].rgb = col;
+    auras[nextAura].brush = br;
+    nextAura = (nextAura + 1) % MAX_AURAS;
+    return br;
+}
+void glow(float cx, float cy, float rx, float ry, uint32_t col, float a) {
+    if (rx <= 0 || ry <= 0 || a <= 0)
+        return;
+    ID2D1RadialGradientBrush *br = aura(col);
+    if (!br) return;
+    D2D1_ELLIPSE el = {{cx, cy}, rx, ry};
+    ID2D1RadialGradientBrush_SetCenter(br, el.point);
+    ID2D1RadialGradientBrush_SetRadiusX(br, rx);
+    ID2D1RadialGradientBrush_SetRadiusY(br, ry);
+    ID2D1RadialGradientBrush_SetOpacity(br, fminf(a, 1));
+    ID2D1RenderTarget_FillEllipse(rt, &el, (ID2D1Brush *)br);
+}
+void ray(float x, float y, float angle, float length, float width, uint32_t col, float alpha) {
+    float c = cosf(angle)*scale, s = sinf(angle)*scale;
+    D2D1_MATRIX_3X2_F m = mat(c, c, ox + x*scale, oy + y*scale);
+    m._12 = s;
+    m._21 = -s;
+    ID2D1RenderTarget_SetTransform(rt, &m);
+    glow(length*.39f, 0, length*.61f, width, col, alpha);
+    transform();
 }
 static IDWriteTextFormat *format(float sz, int face) {
     int size = (int)(sz + .5f);
@@ -422,8 +483,8 @@ float text_width(const wchar_t *s, float sz, int face) {
     }
     return width;
 }
-void label(const wchar_t *s, float x, float y, float w, float h, float sz, uint32_t c, float a, int face,
-           int align) {
+static void paint_label(const wchar_t *s, float x, float y, float w, float h, float sz, ID2D1Brush *paint,
+                        int face, int align) {
     if (!s || !*s)
         return;
     IDWriteTextFormat *f = format(sz, face);
@@ -433,8 +494,29 @@ void label(const wchar_t *s, float x, float y, float w, float h, float sz, uint3
                                   DWRITE_TEXT_ALIGNMENT_TRAILING};
     IDWriteTextFormat_SetTextAlignment(f, ta[align]);
     D2D1_RECT_F r = {x, y, x + w, y + h};
-    ID2D1RenderTarget_DrawText(rt, s, (UINT32)wcslen(s), f, &r, ink(c, a), D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    ID2D1RenderTarget_DrawText(rt, s, (UINT32)wcslen(s), f, &r, paint, D2D1_DRAW_TEXT_OPTIONS_CLIP,
                                DWRITE_MEASURING_MODE_NATURAL);
+}
+void label(const wchar_t *s, float x, float y, float w, float h, float sz, uint32_t c, float a, int face,
+           int align) {
+    paint_label(s,x,y,w,h,sz,ink(c,a),face,align);
+}
+void foil_label(const wchar_t *s, float x, float y, float w, float h, float sz, uint32_t top,
+                uint32_t bottom, float alpha, int font, int align) {
+    D2D1_GRADIENT_STOP stops[] = {{0, color(top,alpha)}, {.42f, color(top,alpha)},
+                                  {.79f, color(bottom,alpha)}, {1, color(top,alpha)}};
+    ID2D1GradientStopCollection *gradient = NULL;
+    ID2D1LinearGradientBrush *foil = NULL;
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES bounds = {{x,y}, {x,y+h}};
+    if (SUCCEEDED(rt->lpVtbl->CreateGradientStopCollection(rt,stops,4,D2D1_GAMMA_2_2,
+                                                           D2D1_EXTEND_MODE_CLAMP,&gradient))) {
+        ID2D1RenderTarget_CreateLinearGradientBrush(rt,&bounds,NULL,gradient,&foil);
+        ID2D1GradientStopCollection_Release(gradient);
+    }
+    if (foil) {
+        paint_label(s,x,y,w,h,sz,(ID2D1Brush *)foil,font,align);
+        ID2D1LinearGradientBrush_Release(foil);
+    } else label(s,x,y,w,h,sz,top,alpha,font,align);
 }
 void art(int id, float x, float y, float w, float h, float sx, float sy, float sw, float sh, float a,
          int flip) {
@@ -468,20 +550,27 @@ void sprite(int id, float x, float feet, float size, float a, int flip) {
     art(3, x - size * .5f, feet - size * .966f, size, size, (id % 6) * 256.f, (id / 6) * 256.f, 256, 256, a,
         flip);
 }
-void effect_stamp(int tile, float cx, float cy, float w, float h, float r, float opacity) {
-    if (opacity <= 0 || w <= 0 || h <= 0)
+static void stamp(int sheet, int cols, int tile, float cx, float cy, float w, float h, float r, float opacity) {
+    if (opacity <= 0 || w == 0 || h <= 0)
         return;
-    float co = cosf(r) * scale, si = sinf(r) * scale;
-    D2D1_MATRIX_3X2_F m = mat(co, co, ox + cx * scale, oy + cy * scale);
-    m._12 = si;
+    float co = cosf(r) * scale, si = sinf(r) * scale, flip = w < 0 ? -1 : 1;
+    D2D1_MATRIX_3X2_F m = mat(co * flip, co, ox + cx * scale, oy + cy * scale);
+    m._12 = si * flip;
     m._21 = -si;
     ID2D1RenderTarget_SetTransform(rt, &m);
+    w = fabsf(w);
     D2D1_RECT_F dst = {-w * .5f, -h * .5f, w * .5f, h * .5f};
-    float sx = (tile % 5) * 256, sy = (tile / 5) * 256;
+    float sx = (tile % cols) * 256, sy = (tile / cols) * 256;
     D2D1_RECT_F src = {sx, sy, sx + 256, sy + 256};
-    ID2D1RenderTarget_DrawBitmap(rt, images[ART_ULTIMATE], &dst, fminf(1, opacity),
+    ID2D1RenderTarget_DrawBitmap(rt, images[sheet], &dst, fminf(1, opacity),
                                  D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, &src);
     transform();
+}
+void effect_stamp(int tile, float cx, float cy, float w, float h, float r, float opacity) {
+    stamp(ART_ULTIMATE, 5, tile, cx, cy, w, h, r, opacity);
+}
+void element_stamp(int tile, float cx, float cy, float w, float h, float r, float opacity) {
+    stamp(ART_ELEMENTS, 3, tile, cx, cy, w, h, r, opacity);
 }
 static const unsigned char *fogSource;
 void invalidate_shroud(void) {

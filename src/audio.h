@@ -1,5 +1,6 @@
 #ifndef RIFT_AUDIO_H
 #define RIFT_AUDIO_H
+#define AUDIO_RATE 22050
 #ifdef RIFT_CAPTURE
 int audio_capture_open(void);
 void audio_capture_block(short *p, int count, int menu);

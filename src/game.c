@@ -860,6 +860,30 @@ static void die(Game *g, int id, int killer) {
         }
     u->used = 0;
 }
+float damage_rise(float progress) {
+    return 51*progress + 10*sinf(progress*3.14159f);
+}
+/* Pick a screen offset once. A triple hit should read as three numbers,
+   without making previously displayed hits jump when the next one lands.
+   Keep f->a unchanged for fog checks and consume no extra simulation RNG. */
+static V number_offset(const Game *g, V p) {
+    static const V slots[] = {{0,0}, {-48,1}, {48,1}, {-27,27}, {27,27}, {-74,27}, {74,27}};
+    enum { COUNT = sizeof slots / sizeof *slots };
+    unsigned occupied = 0;
+    for (int j = 0; j < MAXFX; j++) {
+        const Fx *n = &g->fx[j];
+        if (!n->live || n->kind != FX_NUMBER || n->life < .13f) continue;
+        float age = 1-n->life/n->total;
+        V delta = add(sub(n->a,p),n->b);
+        delta.y -= damage_rise(age);
+        for (int i = 0; i < COUNT; i++)
+            if (fabsf(slots[i].x-delta.x) < 41 && fabsf(slots[i].y-delta.y) < 24)
+                occupied |= 1u << i;
+    }
+    for (int i = 0; i < COUNT; i++)
+        if (!(occupied & (1u << i))) return slots[i];
+    return slots[0];
+}
 static void damage(Game *g, int src, int id, float amt, float slow, float stun, int skill) {
     if (g->winner >= 0 || !alive(&g->u[id]))
         return;
@@ -913,7 +937,8 @@ static void damage(Game *g, int src, int id, float amt, float slow, float stun, 
             game_notice(g, L"受到攻击，回城已中断");
     }
     if ((id == 0 || src == 0) && amt >= 1) {
-        fx(g, FX_NUMBER, add(u->pos, vec((rnd(g) - .5f) * 20, -36)), vec(0, 0), .72f, skill ? 22 : 17,
+        V pos = add(u->pos, vec((rnd(g) - .5f) * 20, -36));
+        fx(g, FX_NUMBER, pos, number_offset(g,pos), .72f, skill ? 22 : 17,
            id == 0 ? RED
            : skill ? GOLD
                    : 0xf5f3df,
@@ -1023,8 +1048,10 @@ static void dash(Game *g, Unit *u, V d, float range) {
     u->pos = dash_end(g, u->pos, d, range);
     u->repath = 0;
 }
-static void ultimate_fx(Game *g, int type, Unit *u, V a, V b, float duration, float radius) {
-    fx(g, type, a, b, duration, radius, heroes[u->role].color, u->role)->team = u->team;
+static Fx *ultimate_fx(Game *g, int type, Unit *u, V a, V b, float duration, float radius) {
+    Fx *f = fx(g, type, a, b, duration, radius, heroes[u->role].color, u->role);
+    f->team = u->team;
+    return f;
 }
 /* Melee ultimates resolve on their authored contact frame. Ranged zones have
    their own projectile timer and survive the caster's subsequent movement. */
@@ -1048,12 +1075,13 @@ static void release_ultimate(Game *g, int id) {
 }
 /* Each seal is a real delayed hit; draw both its tell and its impact at the hit
    location so a moving target can dodge even the later links of a sequence. */
-static void seal(Game *g, int id, V center, V origin, float delay, float radius,
+static void seal(Game *g, int id, V center, V origin, SealMotion motion, float delay, float radius,
                  float damageAmount, float slow, float stun) {
     Unit *u = &g->u[id];
     Shot *s = shot(g,id,3,center,vec(0,0),delay,damageAmount,heroes[u->role].color);
     s->radius=radius; s->slow=slow; s->stun=stun; s->style=SHOT_SEAL;
-    ultimate_fx(g,FX_ULT_CAST,u,center,origin,delay,radius);
+    s->seal = motion;
+    ultimate_fx(g,FX_ULT_CAST,u,center,origin,delay,radius)->seal = motion;
 }
 int hero_seals(int r,V p,V aim,V facing,V out[5],float *radius){
     if(r<5 || r>=HERO_COUNT) return 0;
@@ -1135,10 +1163,12 @@ static void cast_second_roster(Game *g, int id, int slot, V aim, V d, float powe
     } else {
         /* First hit, interval, power ratio, slow and stun. */
         static const float timing[][5]={{.53f,0,3.1f,0,1.05f},{.38f,.20f,1.16f,1.35f,0},
-            {.44f,.19f,1.37f,0,0},{.62f,0,2.65f,.85f,1.45f},{.355f,.105f,1.02f,1.05f,0}};
+            {.44f,.19f,1.37f,0,0},{.62f,0,2.65f,.85f,1.45f},{.355f,INK_INTERVAL,1.02f,1.05f,0}};
         const float *s=timing[r-5];V centers[5];float radius;
         int n=hero_seals(r,p,aim,d,centers,&radius);
-        for(int j=0;j<n;j++) seal(g,id,centers[j],p,s[0]+s[1]*j,radius,power*s[2],s[3],s[4]);
+        for(int j=0;j<n;j++)
+            seal(g,id,centers[j],j ? centers[j-1] : p,(SealMotion){d,j},
+                 s[0]+s[1]*j,radius,power*s[2],s[3],s[4]);
     }
 }
 int game_cast(Game *g, int id, int slot, V aim) {
@@ -1783,9 +1813,13 @@ static void shots(Game *g, float dt) {
         if (s->kind == 3) {
             if (s->life <= 0) {
                 area(g, s->owner, s->p, s->radius, s->damage, s->slow, s->stun, 0);
+                /* Match the player's accents to each actual landing, not to
+                   button-down. Don't stack ten players' sounds in a fight. */
+                if (s->style == SHOT_SEAL && s->owner == 0)
+                    sound(g, S_THUNDER + k->role - 5);
                 if (s->style == SHOT_ARROW_RAIN || s->style == SHOT_METEOR || s->style == SHOT_SEAL)
                     ultimate_fx(g, FX_ULT_IMPACT, k, s->p, s->p, s->style == SHOT_METEOR ? .85f : .59f,
-                                s->radius);
+                                s->radius)->seal = s->seal;
                 else
                     fx(g, FX_BURST, s->p, s->p, .55f, s->radius, s->color, 0);
                 s->live = 0;

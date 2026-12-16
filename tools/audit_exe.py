@@ -7,6 +7,7 @@ from hashlib import sha256
 from pathlib import Path
 import argparse
 import re
+import struct
 import pefile
 
 
@@ -32,8 +33,12 @@ def audit(exe):
                 seen.add(idx)
                 if b.startswith(b'\xff\xd8\xff') or b.startswith(b'II\xbc\x01') or b.startswith(b'\x89PNG\r\n\x1a\n'):
                     kind = "still images / sprite atlases"
-                elif b[:4] == b'RIFF' and b[8:12] == b'WAVE':
-                    kind = "WAV audio"
+                elif b.startswith(b'RVB1') and idx == 300:
+                    n, = struct.unpack_from("<I", b, 4)
+                    samples = struct.unpack_from(f"<{n}I", b, 8)
+                    if n == 0 or len(b) != 8 + 4*n + sum((v+1)//2 for v in samples):
+                        raise ValueError("Invalid speech fallback bank")
+                    kind = f"compact speech fallback ({n} lines)"
                 else:
                     raise ValueError(f"Unexpected payload format: {idx}")
                 counts[kind] += 1
@@ -46,7 +51,7 @@ def audit(exe):
     for k in counts:
         print(f"{k}: {counts[k]} entries, {sizes[k]:,} bytes")
     print(f"Other PE data: {len(binary)-sum(sizes.values()):,} bytes; appended overlay: 0 bytes")
-    print(f"No embedded video. Total: {len(binary):,} bytes; SHA-256 {sha256(binary).hexdigest()}")
+    print(f"No embedded WAV or video. Total: {len(binary):,} bytes; SHA-256 {sha256(binary).hexdigest()}")
 
 
 if __name__ == "__main__":

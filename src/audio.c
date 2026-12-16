@@ -3,19 +3,21 @@
 #include <mmsystem.h>
 #include <math.h>
 #include <stdint.h>
-#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "audio.h"
 #include "game.h"
-#define RATE 22050
+#include "score.h"
+#include "voice.h"
+#define RATE AUDIO_RATE
 #define CHUNK 512
 #define TAU 6.28318530718f
-enum { MUSIC = SOUND_COUNT, QUEUE = 6 };
+enum { QUEUE = 6 };
 typedef struct {
     const int16_t *pcm;
-    int frames, channels;
+    int frames;
 } Clip;
-static Clip bank[SOUND_COUNT + 1];
+static Clip bank[VO_COUNTDOWN];
 static short synth[VO_COUNTDOWN][RATE];
 static short accent[3][RATE / 2];
 static HWAVEOUT out;
@@ -29,53 +31,29 @@ typedef struct {
     unsigned tick;
 } Cue;
 static Cue queue[QUEUE];
-static int active = -1, speechPos, pending, mute, enabled, musicPos, sfxSlot;
+static int active = -1, speechPos, pending, mute, enabled, sfxSlot;
+static Speech speech;
 static unsigned sampleTick;
 static float musicGain, duck = 1;
 static int pickHold;
 static float pickMusic=1;
 #define PICK_RELEASE (RATE/80)
-static unsigned u32(const unsigned char *p) {
-    return p[0] | (unsigned)p[1] << 8 | (unsigned)p[2] << 16 | (unsigned)p[3] << 24;
-}
-static int pcm_resource(int id, int res, int channels) {
-    HRSRC r = FindResourceW(NULL, MAKEINTRESOURCEW(res), MAKEINTRESOURCEW(10));
-    if (!r)
-        return 0;
-    unsigned size = SizeofResource(NULL, r);
-    const unsigned char *p = LockResource(LoadResource(NULL, r));
-    if (!p || size < 44 || memcmp(p, "RIFF", 4) || memcmp(p + 8, "WAVE", 4))
-        return 0;
-    int fmt = 0;
-    for (unsigned i = 12; size - i >= 8;) {
-        unsigned n = u32(p + i + 4);
-        if (n > size - i - 8)
-            return 0;
-        const unsigned char *v = p + i + 8;
-        if (!memcmp(p + i, "fmt ", 4) && n >= 16)
-            fmt =
-                v[0] == 1 && v[1] == 0 && v[2] == channels && v[3] == 0 && u32(v + 4) == RATE && v[14] == 16;
-        if (!memcmp(p + i, "data", 4) && fmt && n >= 4) {
-            bank[id] = (Clip){(const int16_t *)v, (int)n / (channels * 2), channels};
-            return 1;
-        }
-        i += 8 + n;
-        if ((n & 1) && i < size)
-            i++;
-    }
-    return 0;
-}
 static int prepare(void) {
-    int ok = pcm_resource(MUSIC, 390, 2);
-    for (int i = VO_COUNTDOWN; i < SOUND_COUNT; i++)
-        ok &= pcm_resource(i, 300 + i - VO_COUNTDOWN, 1);
-    const float hz[] = {250,130,470,170,590,890,700,420,590,520,240,127,78,1650,294,392,494,247,330,370,523,220,587,277,110,62};
-    const float dur[] = {.12f,.13f,.29f,.57f,.42f,.24f,.42f,.35f,.12f,.88f,.80f,.095f,.52f,.39f,.38f,.38f,.38f,.38f,.38f,.38f,.38f,.38f,.38f,.38f,.82f,.98f};
+    int ok = voice_init();
+    score_reset();
+    sampleTick = sfxSlot = 0;
+    musicGain = 0;
+    duck = pickMusic = 1;
+    const float hz[] = {250,130,470,170,590,890,700,420,590,520,240,127,78,1650,
+                        294,392,494,247,330,370,523,220,587,277,110,62, 53,392,89,1175,108};
+    const float dur[] = {.12f,.13f,.29f,.57f,.42f,.24f,.42f,.35f,.12f,.88f,.80f,.095f,.52f,.39f,
+                         .38f,.38f,.38f,.38f,.38f,.38f,.38f,.38f,.38f,.38f,.82f,.98f,
+                         .68f,.43f,.32f,.65f,.19f};
     _Static_assert(sizeof hz/sizeof *hz==VO_COUNTDOWN && sizeof dur/sizeof *dur==VO_COUNTDOWN, "missing synthesized sound");
     uint32_t rng = 132;
     for (int i = 0; i < VO_COUNTDOWN; i++) {
         int n = (int)(RATE * dur[i]);
-        bank[i] = (Clip){synth[i], n, 1};
+        bank[i] = (Clip){synth[i], n};
         float ph = 0, low = 0;
         for (int j = 0; j < n; j++) {
             float t = (float)j / RATE, x = t / dur[i];
@@ -126,8 +104,38 @@ static int prepare(void) {
                     1600 * env * sinf(TAU * 440 * t);
             } else if (i == S_FRACTURE) {
                 y=(7300*low+6600*sinf(TAU*(42*t+1.6f*(1-expf(-20*t)))))*env;
-                float d=t-.065f;
-                if(d>0)y+=expf(-6*d)*(1-x)*(2100*sinf(TAU*2105*d)+1550*sinf(TAU*2872*d)+1650*noise);
+                /* The initial split, separate ringing facets, then the much
+                   lower stone socket falling into place at 460 ms. */
+                static const float delay[] = {.008f,.034f,.079f,.127f,.205f,.344f,.581f,.719f};
+                static const float pitch[] = {2105,2872,1523,3137,2406,1797,2628,1992};
+                for (int k = 0; k < 8; k++) {
+                    float d = t - delay[k];
+                    if (d < 0 || d > .38f) continue;
+                    float w = TAU * pitch[k] * d;
+                    float ring = sinf(w) + .35f*sinf(1.47f*w) + noise*expf(-90*d);
+                    y += ring * (2250 - 127*k) * expf(-14*d) * fminf(1, d*970);
+                }
+                float d = t-.46f;
+                if (d > 0)
+                    y += (4150*low + 2390*sinf(TAU*d*66)) * expf(-10*d) * fminf(1,d*190);
+                y *= fminf(1, (1-x)*40);
+            } else if (i == S_THUNDER) {
+                float crack = expf(-44*t) + .61f*expf(-80*fabsf(t-.105f));
+                y = env * (5300*sinf(ph + 6*(1-expf(-26*t))) + 10700*low) +
+                    crack*(noise-low)*4900;
+            } else if (i == S_TIDE) {
+                /* Short plucked fifth over a slower swell of filtered spray. */
+                y = 2400*env*(sinf(ph)+.44f*sinf(1.5f*ph)+.21f*sinf(3.01f*ph)) +
+                    4100*low*sinf(x*TAU*.5f)*(1-x);
+            } else if (i == S_FURNACE) {
+                y = (3800*sinf(ph + 4*(1-expf(-34*t))) + low*7500 + noise*2300*expf(-19*t))*env;
+            } else if (i == S_FROST) {
+                y = env*(2450*sinf(ph)+1400*sinf(ph*1.502f)+810*sinf(ph*2.78f)+3600*noise*expf(-35*t));
+                if (t > .09f)
+                    y += 1330*sinf((t-.09f)*TAU*1760)*expf(-9*(t-.09f))*(1-x);
+            } else if (i == S_INK) {
+                y = (2280*sinf(ph + 5*(1-expf(-32*t))) + 5300*low)*env +
+                    (noise-low)*740*sinf(x*TAU*.5f)*(1-x);
             }
             synth[i][j] = (short)y;
         }
@@ -151,6 +159,7 @@ static int prepare(void) {
 void audio_clear(void) {
     active = -1;
     pending = 0;
+    speech = (Speech){0};
     speechPos = 0;
     pickHold=0;
     for (int i = 0; i < 12; i++)
@@ -170,7 +179,7 @@ static int priority(int id) {
     return 1;
 }
 void audio_event(int id) {
-    if (!enabled || mute || id < 0 || id >= SOUND_COUNT || !bank[id].pcm)
+    if (!enabled || mute || id < 0 || id >= SOUND_COUNT)
         return;
     if (id >= VO_COUNTDOWN) {
         if (priority(id) == 5) {
@@ -226,19 +235,23 @@ static void mix(short *dst, int frames, int menu) {
         while (active < 0 && pending) {
             Cue cue = queue[0];
             memmove(queue, queue + 1, (--pending) * sizeof *queue);
-            if (priority(cue.id) >= 4 || sampleTick - cue.tick < RATE * 4u) {
+            if (priority(cue.id) < 4 && sampleTick - cue.tick >= RATE * 4u)
+                continue;
+            speech = voice_line(cue.id);
+            /* Pin either the synthesized take or the fallback until this
+               line finishes. A worker publishing a take cannot swap it mid-word. */
+            if (speech.frames) {
                 active = cue.id;
                 speechPos = 0;
             }
         }
         float v = 0, s = 0;
         if (active >= 0) {
-            Clip c = bank[active];
             int sig = active == VO_FIRST ? 0 : active == VO_RALLY ? 1 : active == VO_MARCH ? 2 : -1;
-            v = c.pcm[speechPos] * .86f;
+            v = speech.pcm[speechPos] * .86f;
             if (sig >= 0 && speechPos < RATE / 2)
                 v += accent[sig][speechPos];
-            if (++speechPos >= c.frames)
+            if (++speechPos >= speech.frames)
                 active = -1;
         }
         float target = active >= 0 ? .47f : 1;
@@ -255,13 +268,12 @@ static void mix(short *dst, int frames, int menu) {
                 if (sfx[i].pos >= c.frames || (releasing && --sfx[i].release==0))
                     sfx[i].id = -1;
             }
-        Clip m = bank[MUSIC];
         float l = 0, r = 0;
-        if (m.pcm && (menu || musicGain > .0004f)) {
-            l = m.pcm[2 * musicPos] * musicGain * duck * pickMusic;
-            r = m.pcm[2 * musicPos + 1] * musicGain * duck * pickMusic;
-            if (++musicPos >= m.frames)
-                musicPos = 0;
+        if (!mute && (menu || musicGain > .0004f)) {
+            score_sample(&l, &r);
+            float gain = musicGain * duck * pickMusic;
+            l *= gain;
+            r *= gain;
         }
         s = s * duck + v;
         dst[2 * j] = mute ? 0 : (short)fminf(32500, fmaxf(-32500, s + l));
@@ -276,7 +288,10 @@ void audio_open(void) {
     }
     prepare();
     audio_clear();
+    voice_start();
     for (int k = 0; k < 4; k++) {
+        heads[k] = (WAVEHDR){0};
+        memset(buf[k], 0, sizeof buf[k]);
         heads[k].lpData = (LPSTR)buf[k];
         heads[k].dwBufferLength = sizeof buf[k];
         if (waveOutPrepareHeader(out, &heads[k], sizeof(WAVEHDR)) == MMSYSERR_NOERROR)
@@ -308,27 +323,52 @@ void audio_close(void) {
     out = NULL;
     enabled = 0;
     audio_clear();
+    voice_stop();
 }
-/* Embedded-asset/mixer regression, no audio endpoint or speakers required. */
+/* Exercise the actual score across its wrap, then verify that on a second
+   traversal the ongoing oscillators/reverb reproduce the same phrase. */
+static int score_check(void) {
+    int length = score_length(), probe = 5 * RATE;
+    if (length < RATE * 41 || length >= RATE * 42)
+        return 0;
+    float l = 0, r = 0, left = 0, right = 0;
+    double energy = 0, stereo = 0;
+    for (int i = 0; i < length + probe + 32; i++) {
+        float oldL = l, oldR = r;
+        score_sample(&l, &r);
+        if (!isfinite(l) || !isfinite(r) || fabsf(l) > 26000 || fabsf(r) > 26000)
+            return 0;
+        if (i < length) {
+            energy += l * l + r * r;
+            stereo += (l - r) * (l - r);
+        }
+        if (i == length && (score_position() != 1 || fabsf(l - oldL) > 3500 || fabsf(r - oldR) > 3500))
+            return 0;
+        if (i == probe) {
+            left = l;
+            right = r;
+        }
+        if (i == length + probe && (fabsf(left - l) > .05f || fabsf(right - r) > .05f))
+            return 0;
+    }
+    return sqrt(energy / (2 * length)) > 1700 && sqrt(stereo / length) > 400;
+}
+/* Procedural audio, fallback and mixer regression; no endpoint or voice pack needed. */
 int audio_check(void) {
     if (!prepare())
         return 0;
     audio_clear();
-    if (bank[MUSIC].frames < RATE * 35)
-        return 0;
+    if (!score_check()) return 0;
     for (int i = VO_COUNTDOWN; i < SOUND_COUNT; i++) {
-        if (bank[i].frames < RATE / 2)
+        Speech b = voice_line(i);
+        if (b.frames < RATE / 2)
             return 0;
         int loud = 0;
-        for (int n = 0; n < bank[i].frames; n++)
-            loud += abs(bank[i].pcm[n]) > 900;
+        for (int n = 0; n < b.frames; n++)
+            loud += abs(b.pcm[n]) > 900;
         if (loud < RATE / 12)
             return 0;
     }
-    musicPos = bank[MUSIC].frames - 10;
-    mix(buf[0], CHUNK, 1);
-    if (musicPos != CHUNK - 10)
-        return 0;
     /* Keep the score playing underneath all ten boosted plucks. Rapid cycling
        releases old notes; there must be no hard clipping or stuck duck. */
     musicGain=.60f;pickMusic=1;
@@ -336,9 +376,9 @@ int audio_check(void) {
         double energy=0;
         for(int j=0;j<RATE/10;j++){double v=bank[id].pcm[j];energy+=v*v;}
         if(sqrt(energy/(RATE/10))<3100)return 0;
-        int pos=musicPos;
+        int pos=score_position();
         audio_event(id);mix(buf[0],CHUNK,1);
-        if(pickMusic>.71f || musicPos!=(pos+CHUNK)%bank[MUSIC].frames)return 0;
+        if(pickMusic>.71f || score_position()!=(pos+CHUNK)%score_length())return 0;
         for(int n=0;n<2*CHUNK;n++)if(abs(buf[0][n])>=32500)return 0;
     }
     for(int j=0;j<RATE/CHUNK;j++)mix(buf[0],CHUNK,1);
